@@ -4,6 +4,140 @@ Active scratchpad (What / Why / How + hashes). Older detail lives in CHANGELOG.m
 
 ---
 
+## 2026-12-05: DOT SMS regen + PAC street geocode chain
+
+**What:** Full `regen_dot_sms.sh` on Data (phy-only suites). Parallel Insurrection chain: `--step address` (31,543 `fec_committee` streets with `geocoding_id` NULL) → census → Photon/maps.co/OpenCage → Grok. Fun wrap after `failed=0`; re-stamp Champion `--include-mail` page.
+
+**Why:** Code for phy/mail cards, blanks officers, and 1-USDOT Detail pages is not in the live HTML yet. `grok_pending` is 0; Grok has nothing to chew until those PAC streets become Geocoding rows. 131.9M other `geocoding_id` NULL rows are ZIP-grid FEC (no street) — leave them.
+
+**How:** DOT pid **93789**, log `dot_reporting/regen_dot_sms_20261205_093211.log`. Grok-chain pid **93825**, log `overnight_address_then_grok_20261205_093213.log`. DB split: Data read-only regen, Insurrection writes. Ditto after Grok. Hashes: `1d22f685` feat(fec), `049c7c1f` feat(dot), `01f51e56` feat(address).
+
+## 2026-12-04: oth/pas2/oppexp layout reload + ZIP-grid
+
+**What:** Force-reloaded `oth`/`pas2`/`oppexp` 2024+2026 (21/22/25 fields). Then ZIP-grid `loose_colocator` on city+ZIP FEC rows. Ditto Insurrection→Data.
+
+**Why:** `oth` 20 and `oppexp` 23 misaligned trailing columns. Indiv reload had left ~97M contributors without ZIP-grid.
+
+**How:** `FEC_ONLY=oth,pas2,oppexp FEC_FORCE_INGEST=1 FEC_CYCLES=2024,2026` wrapper 55929, success 23:43 2026-12-04, 68,219,751 rows promoted. Canonicalize wrapper 20119: `zip_loose=131,601,197`. Warehouse 29,043,085 committee txns / 955,956 pas2 / 4,126,796 oppexp / 131,631,193 `loose_colocator`. Copy 84672, sizes 157,328,879,616.
+
+## 2026-12-03: Champion mail mill page (`--include-mail`)
+
+**What:** `--cluster-key` + `--include-mail` on `generate_address_reports.py`. Cards split DOT physical 2 / mailing 676. Phy/mail column. Live Fun colocator pin `LL:33.9874:-117.8871`.
+
+**Why:** Phy-only ranking hid the traffic-school mill. Address slice splits Heights misspellings; colocator already unifies 18 canons.
+
+**How:** Isolated out dir `/tmp/champion-colima`, inject, scoped rsync. Default suite ranking stays phy-only.
+
+---
+
+## 2026-12-02: FEC keep-set rewrite uses Parquet
+
+**What:** `_rewrite_keep` COPY keep rows as Parquet (ZSTD), not TSV.gz.
+
+**Why:** 2026 Addresses rewrite failed at COPY FROM: CSV sniff set `quote="` and died on unterminated quotes in names (`B & P TOWING` / `""` empty cells). UUID columns sniffed as VARCHAR.
+
+**How:** `FORMAT PARQUET`. Tests: `test_rewrite_keep_clears_cycle`, `test_rewrite_keep_survives_quotes_in_name`. Relaunch 2026 indiv after the failed pid 16285.
+
+## 2026-12-01: FEC cycle drop via keep-set rewrite
+
+**What:** `_delete_cycle` COPY-keep ≥500k rows (Addresses + owner table) instead of 50k ART DELETEs. 2026 `indiv` restart after the live 2024 COPY.
+
+**Why:** 2024 address DELETE was ~500k/hour (2 days). Addresses has no `report_year` — grep for the year would hit dates.
+
+**How:** `fec_processor._rewrite_keep`. 2024 COPY finished; 2026 relaunch: `FEC_ONLY=indiv FEC_FORCE_INGEST=1 FEC_CYCLES=2026`. Tests: `test_rewrite_keep_clears_cycle`.
+
+---
+
+## 2026-11-27: FEC cm/indiv expected_fields (reload after archive)
+
+**What:** `cm` expected_fields 31→15, `indiv` 24→21, `oth` 20→21, `oppexp` 23→25. `FEC_ONLY` + `FEC_FORCE_INGEST=1` to re-promote when the zip did not change.
+
+**Why:** Line fixer glued 3 committee rows into 1; ActBlue and Trump National JFC never reached `fec_committees`. `indiv` glued pairs the same way.
+
+**How:** After `geolocate_archive` finishes: `FEC_ONLY=cm FEC_FORCE_INGEST=1 FEC_CYCLES=2024,2026` on Insurrection, then copy to Data. Full `indiv` reload is a separate overnight. Tests: `test_fec_processor.py`.
+
+---
+
+## 2026-11-27: ActBlue / FEC colocator fill by ZIP prefix
+
+**What:** `geolocate_archive` / `finalize_colocators_from_geocoding` fills `fec_contributor` ActBlue (`C00401224`) by 2-digit ZIP first, then other FEC city+ZIP types the same way. Lat/lon + `loose_colocator` uses the same batches.
+
+**Why:** One `UPDATE` of ~16M ActBlue (and ~48M `fec_contributor`) OOMs at 10GB, invalidates DuckDB, and a dirty WAL SIGSEGVs on reopen.
+
+**How:** `geolocate_prev_processor._fill_addresses_colocator_type`. Tests: `test_geolocate_actblue_zip_fill.py`.
+
+---
+
+## 2026-11-27: Grok miss pattern pack v1.4
+
+**What:** Expand `geocoding_patterns.json` for PO Box typos, available on request, Collections Center, %/Attention, advancement offices, chapter labels, placeholder streets. Safe preprocess list includes `university_internal`. Re-run `preprocess_grok_pending.py --grok-failures`.
+
+**Why:** 157 classified Grok misses this batch; preprocess had only caught 2.
+
+**How:** `python3 -u preprocess_grok_pending.py --grok-failures --db-path /Volumes/Insurrection/990data/irs990.duckdb --batch-size 400`. Tests: `test_geocoding_pattern_pack_v14.py`.
+
+---
+
+## 2026-11-23: FEC ZIP loose_colocator + PAC canonicalize
+
+**What:** Null empty Address VARCHAR cells. FEC city+ZIP rows get `loose_colocator` from `Zips`. PAC streets (and other street rows with no canonical) run `Address.canonicalize_address`. `--step address` geocoding requires a street line.
+
+**Why:** FEC COPY left `colocator=''` on ~82M partials; PAC org streets had no canonical. Tight geocoding those FEC rows would fake a pin.
+
+**How:** `address_canonicalize_processor.py`. Overnight `python3 launch_overnight_address_canonicalize.py`. Tests `test_address_canonicalize_processor.py`.
+
+---
+
+## 2026-11-20: Show Don't Tell extra money kinds + recursive extract
+
+**What:** Loader keeps `contract` / `dpa` / `seed` / `acquisition` / `prime_contract` as money flows. Extract gist tells Grok to run its own research prompts (two rounds) before JSON.
+
+**Why:** Grok JSON failed with `kind "contract" is not grant|partner`. Grok already wrote follow-up research prompts and stopped; the user had to paste them back.
+
+**How:** `normalizeEdgeKind` / `isPartnerKind`. Gist + `extract-prompt.txt` recursive section. Branch hash `9afcb2af`. Squash-merged DataRepublican PR 78 as `3a62b5af`.
+
+---
+
+## 2026-11-19: Show Don't Tell hide controls + inspect-open editor
+
+**What:** Green **Hide Controls / Show Controls** drops `#sb-controls`. Inspect (or Alt) on a node or grant sets `editorOpen` so a hidden editor comes back.
+
+**Why:** Canvas overlay sits on the graph in screenshots. Inspect selected a node while the panel stayed `data-editor=off`.
+
+**How:** `controlsOpen` + `#sb[data-controls]`. `clickNode` inspect and `clickEdge` inspect open the editor. Expand/focus/zoom/hide do not. Branch hash `4068f5b0`. Squash-merged DataRepublican PR 77 as `f3e38753`.
+
+---
+
+## 2026-11-15: Show Don't Tell node and flow hovers
+
+**What:** Instant `#sb-graph-tip` on diagram nodes and flows (name, EIN, dollars, partner label). Follows the pointer.
+
+**Why:** Native SVG `<title>` waits a second and sits on a path’s huge bbox. `#sb-canvas` is `isolation: isolate`, so a tip inside the canvas clips.
+
+**How:** `GraphNode.toolTipText` / `GraphEdge.toolTipText`. Hit stroke matches flow width. On `body`, `--dr-z-popover`. Hash: `57a89bda` on `feat/sankeybuilder`.
+
+---
+
+## 2026-11-15: Show Don't Tell table rows + implied USG
+
+**What:** Table **Add row** (`addEmptyNode` / `addEmptyEdge`). First **Gov $** amount synthesizes `us-gov` and a grant; later edits update that grant. Unhides the implied node.
+
+**Why:** Spreadsheet authors start from empty cells. Gov $ on an existing org used to write `govFunds` and stop, so the diagram never grew a USG node until a full reload.
+
+**How:** `upsertNode` always `parseDocument`s so `ensureGovForFunds` runs on update. Pair: `docs/sankeybuilder.md`. Tests: vitest + Playwright `table Add row and Gov $`. Hash: `41faeaa2` on `feat/sankeybuilder` (off `upstream/master`, not `moredata`).
+
+---
+
+## 2026-11-10: Show Don't Tell (`/sankeybuilder/`)
+
+**What:** Author-drawn Sankey on datarepublican. Orgs/people/gov, grants vs partners, IndexedDB, JSON/gist/`#d=`, Grok extract prompt. MVVM. Not the 990 warehouse.
+
+**Why:** Accounting threads on X are tables. Leigh and Samantar's readers need a picture they can share. Browse already draws the money; this page lets a human type the story.
+
+**How:** `/sankeybuilder/` (Jekyll). Extract from Post: gist `twinforces/706b11ec77740c11a1f258fc9d5030db` + post URL → grok.com compose link. Snapshot: `sankeybuilder/extract-prompt.txt`. Diagram click-to-edit flows; Table is TanStack; browse-like 32px palette + inspector. Fixtures via `?url=`. Reader docs: `/sankeybuilder/help/`, `/sankeybuilder/share/`, `/sankeybuilder/extract/`. Pair: `docs/sankeybuilder.md`. Vitest: `sankeybuilder/test/`. Hash: `41faeaa2` on `feat/sankeybuilder`.
+
+---
+
 ## 2026-11-10: sidecars on --step all
 
 **What:** `cms_puf`, `cms_clia_pfs`, `building_footprints`, `usaspending_text`, `cms_puf_hours`, `cms_puf_score`, `cms_puf_watch` are `PIPELINE_STEPS`. PUF downloads in `CmsPufProcessor.run()`.

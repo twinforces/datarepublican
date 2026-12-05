@@ -5,6 +5,163 @@ All notable changes to the IRS 990 Data Processor will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-04 (oth/pas2/oppexp force-reload + ZIP-grid)
+
+### Remaining FEC layout files re-promoted; city+ZIP got 0.5° pins
+- **Why:** After `cm`/`indiv`, `oth` was still 20-field and `oppexp` 23-field. ZIP-grid had last run on the old ~48M contributor set.
+- **Change:** `FEC_FORCE_INGEST=1 FEC_ONLY=oth,pas2,oppexp FEC_CYCLES=2024,2026` on Insurrection (68.2M rows promoted). `address_canonicalize_processor` filled **131,601,197** `loose_colocator` values. Ditto to Data 08:16 2026-12-05. Final: 29,043,085 `fec_committee_transactions`, 955,956 `fec_candidate_spendings`, 4,126,796 `fec_operating_expenditures`.
+- **Doc:** `docs/fec.md`, `docs/address_canonicalize.md`. Hashes: `1d22f685` feat(fec), `01f51e56` feat(address).
+
+---
+
+## [Unreleased] - 2026-12-03 (DOT --include-mail / --cluster-key)
+
+### Mail-drop mills can get a cluster page
+- **Why:** Fun DOT ranking is phy-only. Champion Traffic School at 19083 Colima Rd, Rowland Heights has 2 phy USDOTs and **676 mail** — the mill never ranked. Mail-inclusive pages split those counts so 678 is not labeled physical.
+- **Change:** `generate_address_reports.py --cluster-key … --include-mail` writes that one page. Default ranking unchanged.
+- **Doc:** `docs/generate_address_reports.md`. `dot_policy.py` still phy-only for suites. Hash: `049c7c1f`.
+
+---
+
+## [Unreleased] - 2026-12-03 (blank Detail pages for 1-USDOT yards)
+
+### Solo blank-identity pins get a colocator page
+- **Why:** `blanks.html` only linked Detail when the yard had more than one USDOT. 203 of 707 rows had an address and no page.
+- **Change:** Every LL pin on the blanks roster writes `unsafe-{slug}.html`. Rows with no physical pin still have Search Carriers / SAFER only.
+- **Doc:** `docs/generate_safety_gallery.md`. Test: `test_blanks_html_has_leaflet_and_table`.
+
+---
+
+## [Unreleased] - 2026-12-03 (DOT blanks include census officers)
+
+### MCS-150 company officer NO NAME joins blanks.html
+- **Why:** Placeholder identity is usually `COMPANY_OFFICER_1` (`NO NAME GIVEN AMIT`), not the legal name. The old blanks page only scanned `dot_carriers.legal_name` (~four rows).
+- **Change:** `blanks.html` unions census officer placeholders with legal-name / doubled-name hits. One row per USDOT. Officer column on the table. Bare `NO NAME` matches the officer field only, so `NO NAME TRUCKING LLC` stays off. `--only blanks` reads `{final}/cms_data/dot/company_census.csv` next to the DuckDB file.
+- **Doc:** `docs/generate_safety_gallery.md`. Test: `test_officer_placeholder_from_census_merges`.
+
+---
+
+## [Unreleased] - 2026-12-01 (FEC keep-set TSV rewrite for large cycle drop)
+
+### 50k Addresses DELETE was ~500k rows/hour
+- **Why:** 2024 `fec_contributor` address drop took ~2 days (ART index + CHECKPOINT of 147GB). Contrib DELETE was already fast. 2026 would repeat that.
+- **Change:** ≥500k rows: `COPY` keep-set to TSV.gz (`owner_id` → `report_year`; Addresses has no year), load twin table, swap, recreate indexes. Below 500k: batched DELETE. Live 2024 COPY (pid 95961) still uses the old deleter; restart 2026 after it finishes.
+- **Tests:** `test_fec_processor.py` (`test_rewrite_keep_clears_cycle`).
+
+---
+
+## [Unreleased] - 2026-11-28 (archive export no Addresses join)
+
+### Export JOIN exploded FEC city+ZIP and os._exit(75)
+- **Why:** After lat/lon populate, `_fetch_archive_pairs` `LEFT JOIN Addresses` + `fetchall` via `execute_query` OOMed at 14.8GiB. WAL replay then SIGSEGV/corrupt (bitpacking); parked `*.wal.invalidated_20261128_1436`. Lat/lon populate in that WAL is gone; colocator fills and owner colocators are in the main file.
+- **Change:** Export reads `Geocoding` only, `fetchmany(50k)`, recycle the writer first. `GEOLOCATE_ARCHIVE_SKIP_FINALIZE=1` for export-only. Do not `execute_query` (hard-exit).
+- **Tests:** `test_archive_export_sql_is_geocoding_only`.
+
+---
+
+## [Unreleased] - 2026-11-28 (Charities ART index dropped before owner fill)
+
+### Archive died on Charities colocator ART after 22h of ZIP fills
+- **Why:** Addresses fill completed (fec_contributor 47.96M filled). First `UPDATE Charities` hit `idx_charities_colocator`: FATAL `Only deleted 0 out of 1 rows`. WAL was 0 bytes (checkpoints held).
+- **Change:** Drop owner geo ART indexes before owner UPDATEs. Skip or single-UPDATE a type with <50k pending so a rerun does not CHECKPOINT 101 empty ZIP slices.
+- **Tests:** `test_geolocate_actblue_zip_fill.py`.
+
+---
+
+## [Unreleased] - 2026-11-27 (archive zip fill recycles the writer)
+
+### One pooled write conn sat at 9.3 GiB after ActBlue
+- **Why:** Zip-prefix UPDATEs still used DuckDBPool's singleton `write_conn`. ActBlue 101 prefixes filled 9.3/10GB; remainder OOM'd; Charities ART FATAL; 1.7GB WAL parked (`*.wal.invalidated_20261127_110841`).
+- **Change:** CHECKPOINT after each zip slice; `recycle_write()` on OOM; abort on FATAL. Archive default 16GB.
+- **Tests:** `test_geolocate_actblue_zip_fill.py`.
+
+---
+
+## [Unreleased] - 2026-11-27 (FEC expected_fields)
+
+### Committee master was glued 3-to-1
+- **Why:** `cm` `expected_fields=31` vs a 15-column file. Dangling-line fixer concatenated three committees per row. ActBlue `C00401224` and Trump National Committee JFC `C00873893` were in the zip and not in `fec_committees`. `indiv` 24 vs 21 glued contribution pairs (40-pipe rows in `itcont.fixed.txt`).
+- **Change:** Header counts: cm 15, indiv 21, oth 21, pas2 22, oppexp 25. `FEC_ONLY=cm` and `FEC_FORCE_INGEST=1` so a layout fix can re-promote without a new zip. Reload `fec_committees` after geolocate_archive; `indiv` reload is a later overnight.
+- **Tests:** `test_fec_processor.py` (`test_cm_line_fixer_keeps_third_committee`).
+
+---
+
+## [Unreleased] - 2026-11-27 (ActBlue ZIP-prefix colocator fill)
+
+### Archive finalize no longer UPDATEs 16M ActBlue rows in one shot
+- **Why:** `geolocate_archive` `Addresses fill type=fec_contributor` OOM'd at 9.3 GiB / 10GB (2026-11-27). DuckDB FATAL on a Charities ART index left a 270MB WAL; reopening SIGSEGV'd in `WriteAheadLogReplayer`. ActBlue (`C00401224`) is the 16M-row blob inside `fec_contributor`.
+- **Change:** ActBlue join (`owner_id` → `fec_individual_contributions.fec_cmte_id`) by 2-digit ZIP prefix, then remaining FEC city+ZIP types (`FEC_PARTIAL_TYPES`) by the same prefixes. Lat/lon + `loose_colocator` batched the same way. Park a dirty WAL; do not CHECKPOINT it.
+- **Tests:** `test_geolocate_actblue_zip_fill.py`.
+
+---
+
+## [Unreleased] - 2026-11-27 (Grok miss pattern pack v1.4)
+
+### Park PO typos, Collections Center, on-request, chapter/advancement labels
+- **Why:** 157 Grok-classified misses after Census+API; `available upon request` missed `on request`, `collections?\\s*ctr` missed "Collections Center", PO OCR (`Bos`/`Nox`/`Bx`/…) never hit `mail_drop`.
+- **Change:** `geocoding_patterns.json` v1.4. `university_internal` is a safe preprocess name. `preprocess_grok_pending.py --grok-failures` re-applies.
+- **Tests:** `test_geocoding_pattern_pack_v14.py`.
+
+---
+
+## [Unreleased] - 2026-11-23 (FEC ZIP loose + PAC canonicalize)
+
+### City+ZIP FEC rows get a 0.5° grid; PAC streets canonicalize
+- **Why:** FEC bulk COPY stored `colocator=''` on contributor/transaction/oppexp/candidate rows that only have city+ZIP. PAC type-1 Addresses had no `canonical_address`. `--step address` would have tried to geocode 82M fake streets.
+- **Change:** `address_canonicalize_processor` NULLs empty VARCHAR cells, joins `Zips` for `loose_colocator`, stamps missing `address_id` with `uuidv7()`, runs `Address.canonicalize_address` on street rows. `STREET_GEOCODING_WHERE` requires line1/line2. Front of `--step address`. PAC ingest INSERT now sets `address_id`. Overnight `launch_overnight_address_canonicalize.py`.
+- **Tests:** `test_address_canonicalize_processor.py`.
+
+---
+
+## [Unreleased] - 2026-11-20 (Show Don't Tell money kinds + recursive extract) — `9afcb2af` (merged `3a62b5af`)
+
+### Extra money kinds; Grok researches before JSON
+- **Why:** Paste failed on `contract`, `acquisition`, `seed`, `prime_contract`, `dpa`. Extract gist forbade commentary, so Grok’s follow-up research prompts never ran unless the user pasted them.
+- **Change:** Unknown money kinds stay on the edge and draw as dollar flows. Partner aliases stay dashed. Schema gist: two research rounds, then one JSON; leftovers in `source.note`.
+- **Tests:** vitest schema/viewModel/models; Playwright paste of contract+dpa; extract-prompt.txt asserts the recursive lines.
+
+---
+
+## [Unreleased] - 2026-11-19 (Show Don't Tell controls + inspect) — `4068f5b0` (merged `f3e38753`)
+
+### Hide canvas overlay; inspect unhides the editor
+- **Why:** Zoom / click-mode / circular sit on the graph and ruin screenshots. Inspect selected a node or grant while Hide Editor left the panel off.
+- **Change:** Green **Hide Controls**. Inspect (or Alt) on a node (`clickNode`) or flow (`clickEdge`) sets `editorOpen`. Other click modes leave the editor hidden.
+- **Failed:** Playwright click on `path.sb-hit` with the editor closed — transparent stroke is “not visible”; `force: true` matches the hover spec.
+- **Tests:** vitest `inspect click opens a hidden editor`; Playwright controls toggle + inspect-open.
+
+---
+
+## [Unreleased] - 2026-11-15 (Show Don't Tell hovers) — `57a89bda`
+
+### Instant info on nodes and flows
+- **Why:** The diagram had delayed native `<title>` on flows and nothing on nodes. A tip inside `#sb-canvas` clips because that element is `isolation: isolate`.
+- **Change:** `#sb-graph-tip` on `body`, pointer-following. Node: name, kind, EIN, Gov $. Grant: `from → to`, dollars, label, years, cite. Partner: `from · label · to`. Hit stroke is `max(16, width)` so a thick grant is hoverable.
+- **Failed:** Playwright `hover()` on `path.sb-hit` / `path.sb-grant` — transparent or `pointer-events: none` paths are “not visible.” Node hover plus `force: true` on the hit path.
+- **Tests:** vitest hover copy; Playwright `hovering a node or flow shows an info tip`.
+
+---
+
+## [Unreleased] - 2026-11-15 (Show Don't Tell table + implied USG) — `41faeaa2`
+
+### Empty table rows and live Gov $
+- **Why:** Table view had no way to grow the graph. Typing Gov $ wrote `govFunds` on the org and never re-ran `ensureGovForFunds`, so the implied U.S. government node only appeared after a full parse (load/paste).
+- **Change:** **Add row** on Organizations (`addEmptyNode`, Untitled / Untitled 2) and Flows (`addEmptyEdge`, creates the missing orgs if needed). `upsertNode` always re-parses; `ensureGovForFunds` updates the existing USG grant amount instead of stacking duplicates; first amount unhides `us-gov`.
+- **Failed:** Assigning `govFunds` on the existing `GraphNode` and `notify()` — the table cell stuck, the diagram did not.
+- **Tests:** vitest `viewModel` / `schema`; Playwright `table Add row and Gov $ create an implied USG node`.
+
+---
+
+## [Unreleased] - 2026-11-10 (Show Don't Tell) — `41faeaa2`
+
+### Author Sankey at `/sankeybuilder/`
+- **Why:** Browse is the IRS warehouse. Threads from @labtechleigh and @SamAntar are user-authored graphs (people, partners, one grant). Those need a page that stores JSON, not TSV.
+- **Change:** New Jekyll tool. MVVM (`schema` / `models` / `viewModel` / `view`). Color hashes `ein || slug`. Person nodes are a 32px disc (photo or Lucide `user`). **Extract from Post** opens `grok.com/?q=` with gist `https://gist.github.com/twinforces/706b11ec77740c11a1f258fc9d5030db` plus the post URL. `extract-prompt.txt` is a snapshot of that gist. **Paste JSON** dialog loads a Grok blob (fences stripped). Click a flow to edit it. **Table** view is a TanStack spreadsheet of orgs and flows. Dashed lines are partners, not unknown dollars. Canvas palette and inspector match `/browse/` (32px squares, gray tray). Demo / Rogan / ESRN toolbar buttons removed; fixtures still load by URL. Share: file, gist.githubusercontent.com raw, `#d=` fragment. **Save diagram** downloads SVG. New becomes Clear when the graph has data.
+- **Reader docs:** `/sankeybuilder/help/`, `/sankeybuilder/share/` (gist.github.com → raw URL → Load URL), `/sankeybuilder/extract/` (bootstrap, not the full schema).
+- **Not yet:** Fetching news/X (CORS), Fun mill deploy. Gist publish stays manual (Save JSON → gist.github.com). Canonical merge: DataRepublican PR 77 squash `f3e38753`.
+
+---
+
 ## [Unreleased] - 2026-11-10 (sidecars on --step all) — `52501cac`
 
 ### Warehouse sidecars are pipeline steps
