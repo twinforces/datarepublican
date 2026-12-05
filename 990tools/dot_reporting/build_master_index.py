@@ -52,12 +52,28 @@ FEATURED = (
         "title": "DOT SMS Rogues gallery",
         "blurb": (
             "Physical yards ranked by crash deaths, Apple/PU (worst USDOT / "
-            "its trucks), and mill×harm identity farms. FMCSA SMS current window."
+            "its trucks), mill×harm identity farms, and the 100 deadliest PO Boxes. "
+            "FMCSA SMS current window."
         ),
         "links": (
             ("Volume", "index.html", "Deaths first; click Apple/PU for 1-truck mass-casualty"),
+            ("PO Boxes", "poboxes.html", "Death-first 100 mailboxes (PO:box:zip phy or mail)"),
+            ("Blank identity", "blanks.html", "NO GIVEN NAME / officer + doubled MCS-150 names + map"),
             ("Harm / PU", "rates.html", "Yard/PU and Apple/PU on expected-fatality weights"),
             ("Identity farms", "stacks.html", "Mill×harm = Apple/PU × physical USDOT names"),
+        ),
+    },
+    {
+        "name": "cms_puf_watch",
+        "title": "Medicare physician watch list",
+        "blurb": (
+            "Office hours at a house-sized pin. Mills are five or more people "
+            "with a full office year in a small building. Solo is one person "
+            "far above their specialty. Not a fraud determination."
+        ),
+        "links": (
+            ("Mills", "index.html", "Stacked office years in a small building"),
+            ("Solo outliers", "solo.html", "2× specialty 90th percentile, small site"),
         ),
     },
 )

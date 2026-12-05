@@ -74,7 +74,12 @@
 
   <section class="cards">
     <div class="card"><strong>${cluster['multi_type_count']}</strong><span>address types</span></div>
+% if cluster.get('include_mail'):
+    <div class="card"><strong>${cluster.get('dot_phy_count', 0)}</strong><span>DOT physical</span></div>
+    <div class="card"><strong>${cluster.get('dot_mail_count', 0)}</strong><span>DOT mailing</span></div>
+% else:
     <div class="card"><strong>${cluster['dot_carrier_count']}</strong><span>DOT rows</span></div>
+% endif
     <div class="card"><strong>${cluster['total_rows']}</strong><span>total address rows</span></div>
     <div class="card"><strong>${cluster['charity_count']}</strong><span>charities</span></div>
     <div class="card"><strong>${cluster['grant_count']}</strong><span>grants</span></div>
@@ -153,7 +158,12 @@
   <section>
     <h2>DOT by shared phone</h2>
     <p style="font-size:0.85rem; color:#666; margin-bottom:0.5rem;">
+% if cluster.get('include_mail'):
+      Physical and mailing USDOTs at this key. Mail drops (traffic school, UPS, PMB)
+      show as <code>mail</code> in the carrier table.
+% else:
       Physical addresses only (<code>dot_carrier_phy</code>) — mailing / UPS-store rows are excluded.
+% endif
       Classic shell breakout: one row per phone with active vs inactive counts and power units.
       Click a phone number to filter the carrier list below to that stack
       (e.g. one dispatcher number reused across dozens of paper carriers).
@@ -161,9 +171,13 @@
     <div id="ts-phone-groups" class="ts-table-root"></div>
   </section>
   <section>
-    <h2>DOT carriers (physical)</h2>
+    <h2>DOT carriers${' (physical + mailing)' if cluster.get('include_mail') else ' (physical)'}</h2>
     <p style="font-size:0.85rem; color:#666; margin-bottom:0.5rem;">
+% if cluster.get('include_mail'):
+      Phy/mail column is MCS-150 footprint, not a claim they all park here.
+% else:
       Carriers with this key as <strong>physical</strong> address only.
+% endif
       Default sort: phone → status (A before I) → power units.
       Search for a phone or status <code>I</code>, or click a phone above to filter.
       Live MCS-150 on Search Carriers may show a newer physical than this snapshot.

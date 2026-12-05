@@ -33,6 +33,9 @@ from dot_reporting.generate_safety_gallery import (
     TERMS,
     build_index_table,
     cluster_sql,
+    fetch_blank_clusters,
+    fetch_blanks,
+    patch_gallery_nav,
     measure_fatality_weights,
     rate_sql,
     slug,
@@ -207,18 +210,21 @@ class ClusterRankingTests(unittest.TestCase):
                 ('c2', '222', 'Crash Co', NULL, 2, 'A', '555-0100'),
                 ('c3', '333', 'OOS Co', NULL, 1, 'A', '555-0200'),
                 ('c4', '444', 'Mail Only', NULL, 8, 'A', NULL),
-                ('c5', '555', 'Zip Cluster', NULL, 1, 'A', NULL);
+                ('c5', '555', 'Zip Cluster', NULL, 1, 'A', NULL),
+                ('c6', '666', 'Box Killer', NULL, 1, 'A', '555-0900');
             INSERT INTO Addresses VALUES
                 ('c1', 'dot_carrier_phy', 'LL:33.9:-84.3', '100 Yard Rd', '30301', 33.9, -84.3),
                 ('c2', 'dot_carrier_phy', 'LL:33.9:-84.3', '100 Yard Rd', '30301', 33.9, -84.3),
                 ('c3', 'dot_carrier_phy', 'LL:40.7:-74.0', '9 Dock St', '10013', 40.7, -74.0),
                 ('c4', 'dot_carrier_mail', 'LL:33.9:-84.3', 'PO BOX 1', '30301', NULL, NULL),
-                ('c5', 'dot_carrier_phy', 'ZIP:99999', '1 Nowhere', '99999', NULL, NULL);
+                ('c5', 'dot_carrier_phy', 'ZIP:99999', '1 Nowhere', '99999', NULL, NULL),
+                ('c6', 'dot_carrier_mail', 'PO:99:30301', 'Po Box 99, Atlanta, Ga, 30301', '30301', NULL, NULL);
             INSERT INTO fmcsa_sms_crashes VALUES
                 ('111', '2', '1', 'true', '2', '3'),
                 ('222', '0', '0', 'Y', '1', '1'),
                 ('444', '9', '0', 'true', '3', '3'),
-                ('555', '4', '0', 'true', '2', '2');
+                ('555', '4', '0', 'true', '2', '2'),
+                ('666', '7', '0', 'true', '3', '3');
             INSERT INTO fmcsa_sms_inspections VALUES
                 ('333', '3'),
                 ('333', '0');
@@ -246,20 +252,35 @@ class ClusterRankingTests(unittest.TestCase):
         names = [h["legal_name"] if isinstance(h, dict) else h["legal_name"] for h in hot]
         self.assertEqual(names[0], "Fatal Co")
 
+    def test_pobox_ranks_mail_po_not_yards(self):
+        rows = self.con.execute(cluster_sql(footprint="pobox"), [10]).fetchall()
+        cols = [d[0] for d in self.con.description]
+        clusters = [dict(zip(cols, row)) for row in rows]
+        keys = [c["cluster_key"] for c in clusters]
+        self.assertEqual(keys, ["PO:99:30301"])
+        self.assertEqual(int(clusters[0]["fatalities"]), 7)
+        self.assertEqual(int(clusters[0]["phy_carriers"]), 1)
+        yard_keys = [
+            dict(zip([d[0] for d in self.con.description], row))["cluster_key"]
+            for row in self.con.execute(cluster_sql(), [10]).fetchall()
+        ]
+        self.assertNotIn("PO:99:30301", yard_keys)
+        self.assertNotIn("ZIP:99999", yard_keys)
+
     def test_measure_fatality_weights_from_sms_tables(self):
         w_crash, w_flag, w_oos, meta = measure_fatality_weights(self.con)
-        self.assertEqual(meta["crash_records"], 4)
-        self.assertEqual(meta["crash_fatalities"], 15)
-        self.assertAlmostEqual(w_crash, 15 / 4)
+        self.assertEqual(meta["crash_records"], 5)
+        self.assertEqual(meta["crash_fatalities"], 22)
+        self.assertAlmostEqual(w_crash, 22 / 5)
         self.assertEqual(meta["basic_dots"], 1)
         self.assertEqual(meta["basic_flags"], 1)
-        self.assertAlmostEqual(w_flag, 15 / 1)
+        self.assertAlmostEqual(w_flag, 22 / 1)
         self.assertEqual(meta["flag_counts"]["maint"], 1)
         self.assertEqual(meta["flag_counts"]["unsafe"], 0)
-        self.assertAlmostEqual(meta["fat_per_flag_cat"]["maint"], 15 / 1)
+        self.assertAlmostEqual(meta["fat_per_flag_cat"]["maint"], 22 / 1)
         self.assertEqual(meta["fat_per_flag_cat"]["unsafe"], 0.0)
         self.assertEqual(meta["oos_inspections"], 1)
-        self.assertAlmostEqual(w_oos, 15 / 1)
+        self.assertAlmostEqual(w_oos, 22 / 1)
 
     def test_spoil_rate_scales_by_fleet_size(self):
         """Expected-fatality weights: 26 crashes < 1 death; FedEx rate is tiny."""
@@ -552,6 +573,25 @@ class GalleryHtmlTests(unittest.TestCase):
                         "phy_roster": [],
                     }
                 ],
+                poboxes=[
+                    {
+                        "cluster_key": "PO:99:30301",
+                        "canonical_address": "Po Box 99, Atlanta, Ga, 30301",
+                        "zip_code": "30301",
+                        "fatalities": 7,
+                        "crashes": 1,
+                        "oos_inspections": 0,
+                        "basic_alert_carriers": 0,
+                        "phy_carriers": 1,
+                        "power_units": 1,
+                        "active_power_units": 1,
+                        "spoil_rate": 7.0,
+                        "spoil_in": 7.0,
+                        "mill_score": 7.0,
+                        "hot_carriers": [],
+                        "phy_roster": [],
+                    }
+                ],
             )
             index = (out / "index.html").read_text(encoding="utf-8")
             self.assertRegex(
@@ -573,7 +613,9 @@ class GalleryHtmlTests(unittest.TestCase):
             self.assertIn("safer.fmcsa.dot.gov", detail)
             self.assertIn("searchcarriers.com/company/111", detail)
             self.assertIn("motus.dot.gov", detail)
-            self.assertIn("All physical USDOT numbers", detail)
+            self.assertIn("All USDOT numbers", detail)
+            self.assertIn("poboxes.html", index)
+            self.assertIn("blanks.html", index)
             self.assertIn("__TS_TABLES__", detail)
             self.assertIn("ts-carriers", detail)
             self.assertIn("ts-phone-groups", detail)
@@ -607,6 +649,12 @@ class GalleryHtmlTests(unittest.TestCase):
             self.assertIn("per Maint", rates)
             self.assertIn("per OOS", rates)
             self.assertIn("one-truck yard", rates)
+            boxes = (out / "poboxes.html").read_text(encoding="utf-8")
+            self.assertIn("DOT unsafe PO Boxes", boxes)
+            self.assertIn("Po Box 99", boxes)
+            self.assertIn("poboxes.html", boxes)
+            self.assertIn(f"unsafe-{slug('PO:99:30301')}.html", boxes)
+            self.assertIn("paperwork address", boxes)
             rate_payload = build_index_table(
                 [
                     {
@@ -701,6 +749,167 @@ class GalleryHtmlTests(unittest.TestCase):
         self.assertIn("Vehicle maintenance", carriers["rows"][0]["basic_html"])
         self.assertIn("Universe weight", carriers["rows"][0]["basic_html"])
         self.assertAlmostEqual(carriers["rows"][0]["basic_w"], FAT_PER_MAINT, places=1)
+
+
+class BlankIdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.con = duckdb.connect(":memory:")
+        self.con.execute(
+            """
+            CREATE TABLE dot_carriers (
+                id VARCHAR, dot_number VARCHAR, legal_name VARCHAR,
+                dba_name VARCHAR, power_units INTEGER, status_code VARCHAR,
+                phone VARCHAR, add_date DATE, mcs150_date DATE
+            );
+            CREATE TABLE Addresses (
+                owner_id VARCHAR, address_type VARCHAR, colocator VARCHAR,
+                canonical_address VARCHAR, zip_code VARCHAR,
+                latitude DOUBLE, longitude DOUBLE
+            );
+            CREATE TABLE fmcsa_sms_crashes (
+                dot_norm VARCHAR, fatalities VARCHAR, injuries VARCHAR,
+                tow_away VARCHAR, time_weight VARCHAR, severity_weight VARCHAR
+            );
+            CREATE TABLE fmcsa_sms_inspections (
+                dot_norm VARCHAR, oos_total VARCHAR
+            );
+            CREATE TABLE fmcsa_sms_basics (
+                dot_norm VARCHAR,
+                unsafe_driv_ac VARCHAR, unsafe_driv_basic_alert VARCHAR,
+                hos_driv_ac VARCHAR, hos_driv_basic_alert VARCHAR,
+                driv_fit_ac VARCHAR, driv_fit_basic_alert VARCHAR,
+                contr_subst_ac VARCHAR, contr_subst_basic_alert VARCHAR,
+                veh_maint_ac VARCHAR, veh_maint_basic_alert VARCHAR,
+                unsafe_load_ac VARCHAR, unsafe_load_basic_alert VARCHAR,
+                crash_ind_ac VARCHAR, crash_ind_basic_alert VARCHAR
+            );
+            INSERT INTO dot_carriers VALUES
+                ('b1', '111', 'NO NAME GIVEN SURJIT', 'ROAD RUNNER', 1, 'I',
+                 '5307558284', '2019-05-08', '2023-04-22'),
+                ('b2', '222', 'HAROLD HAROLD', NULL, 1, 'A',
+                 '5550001111', '2006-06-20', '2006-06-20'),
+                ('b3', '333', 'JOHNSON & JOHNSON LOGISTICS LINE LLC', NULL, 3, 'A',
+                 '7708735685', '2026-06-15', '2026-06-15'),
+                ('b4', '444', 'CONSTRUCTION CONSTRUCTION', NULL, 1, 'A',
+                 '7709404534', '2026-06-01', '2026-06-01'),
+                ('b5', '555', 'NORMAL FREIGHT LLC', NULL, 4, 'A',
+                 '5550002222', '2020-01-01', '2020-01-01'),
+                ('b6', '666', 'YUBA SIDEKICK LLC', NULL, 1, 'A',
+                 '5307558284', '2019-06-01', '2019-06-01'),
+                ('b7', '777', 'DBROS TRANS INC', NULL, 1, 'A',
+                 '3170001111', '2024-03-01', '2024-03-01'),
+                ('b8', '888', 'NO NAME TRUCKING LLC', NULL, 1, 'A',
+                 '5550003333', '2021-01-01', '2021-01-01');
+            INSERT INTO Addresses VALUES
+                ('b1', 'dot_carrier_phy', 'LL:39.1487:-121.6392',
+                 '1315 Dustin Dr Apt 14, Yuba City, Ca, 95993', '95993',
+                 39.1487, -121.6392),
+                ('b6', 'dot_carrier_phy', 'LL:39.1487:-121.6392',
+                 '1315 Dustin Dr Apt 14, Yuba City, Ca, 95993', '95993',
+                 39.1487, -121.6392),
+                ('b2', 'dot_carrier_phy', 'LL:40.0:-74.0',
+                 '1 Main St, Newark, Nj, 07102', '07102', 40.0, -74.0),
+                ('b7', 'dot_carrier_phy', 'LL:39.1487:-121.6392',
+                 '1315 Dustin Dr Apt 14, Yuba City, Ca, 95993', '95993',
+                 39.1487, -121.6392);
+            """
+        )
+
+    def tearDown(self):
+        self.con.close()
+
+    def test_placeholder_and_doubled_not_ampersand_firms(self):
+        rows = fetch_blanks(self.con)
+        names = {r["legal_name"] for r in rows}
+        self.assertEqual(names, {"NO NAME GIVEN SURJIT", "HAROLD HAROLD"})
+        kinds = {r["legal_name"]: r["blank_kind"] for r in rows}
+        self.assertEqual(kinds["NO NAME GIVEN SURJIT"], "placeholder")
+        self.assertEqual(kinds["HAROLD HAROLD"], "doubled")
+
+    def test_blanks_html_has_leaflet_and_table(self):
+        rows = fetch_blanks(self.con)
+        by_name = {r["legal_name"]: r for r in rows}
+        self.assertEqual(by_name["NO NAME GIVEN SURJIT"]["yard_dots"], 3)
+        self.assertEqual(by_name["HAROLD HAROLD"]["yard_dots"], 1)
+        clusters = fetch_blank_clusters(self.con, rows)
+        keys = {c["cluster_key"] for c in clusters}
+        self.assertEqual(keys, {"LL:39.1487:-121.6392", "LL:40.0:-74.0"})
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            write_gallery(
+                [], out, db_path=":memory:", blanks=rows, blank_clusters=clusters
+            )
+            html = (out / "blanks.html").read_text(encoding="utf-8")
+            self.assertIn("DOT blank identity", html)
+            self.assertIn("leaflet-map", html)
+            self.assertIn("NO NAME GIVEN SURJIT", html)
+            self.assertIn("HAROLD HAROLD", html)
+            self.assertNotIn("JOHNSON & JOHNSON", html)
+            self.assertIn("__LEAFLET_MAP__", html)
+            self.assertIn("39.1487", html)
+            self.assertIn("searchcarriers.com/company/111", html)
+            self.assertIn("safer.fmcsa.dot.gov", html)
+            yuba = "unsafe-ll-39-1487--121-6392.html"
+            self.assertIn(yuba, html)
+            self.assertIn("Detail →", html)
+            harold_slug = "unsafe-ll-40-0--74-0.html"
+            self.assertIn(harold_slug, html)
+            detail = (out / yuba).read_text(encoding="utf-8")
+            self.assertIn("NO NAME GIVEN SURJIT", detail)
+            self.assertIn("YUBA SIDEKICK LLC", detail)
+            self.assertIn("All USDOT numbers at this colocator", detail)
+            harold = (out / harold_slug).read_text(encoding="utf-8")
+            self.assertIn("HAROLD HAROLD", harold)
+            index = (out / "index.html").read_text(encoding="utf-8")
+            self.assertIn("blanks.html", index)
+
+    def test_patch_gallery_nav_inserts_blank_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            old = (
+                '<p class="meta"><a href="../master_index.html">All reports</a> · '
+                '<a href="index.html">Volume</a> · '
+                '<a href="poboxes.html">PO Boxes</a> · '
+                '<a href="rates.html">Harm / PU</a> · '
+                '<a href="stacks.html">Identity farms</a></p>'
+            )
+            (out / "index.html").write_text(
+                f"<html><body>{old}<p class='meta'>Generated</p></body></html>",
+                encoding="utf-8",
+            )
+            n = patch_gallery_nav(out)
+            html = (out / "index.html").read_text(encoding="utf-8")
+            self.assertEqual(n, 1)
+            self.assertIn("blanks.html", html)
+            self.assertIn("Blank identity", html)
+            self.assertIn("Generated", html)
+
+    def test_officer_placeholder_from_census_merges(self):
+        csv_path = Path(tempfile.mkdtemp()) / "company_census.csv"
+        csv_path.write_text(
+            "DOT_NUMBER,COMPANY_OFFICER_1,COMPANY_OFFICER_2,LEGAL_NAME\n"
+            "777,NO NAME GIVEN AMIT,,DBROS TRANS INC\n"
+            "111,SURJIT SINGH,,NO NAME GIVEN SURJIT\n"
+            "555,NO NAME,,NORMAL FREIGHT LLC\n"
+            "888,JOHN SMITH,,NO NAME TRUCKING LLC\n",
+            encoding="utf-8",
+        )
+        rows = fetch_blanks(self.con, csv_path)
+        by_dot = {str(r["dot_number"]): r for r in rows}
+        self.assertIn("111", by_dot)
+        self.assertIn("222", by_dot)
+        self.assertIn("777", by_dot)
+        self.assertIn("555", by_dot)
+        self.assertNotIn("888", by_dot)
+        self.assertNotIn("333", by_dot)
+        self.assertEqual(by_dot["777"]["blank_kind"], "placeholder")
+        self.assertEqual(by_dot["777"]["officer_name"], "NO NAME GIVEN AMIT")
+        self.assertEqual(by_dot["777"]["legal_name"], "DBROS TRANS INC")
+        self.assertEqual(by_dot["555"]["officer_name"], "NO NAME")
+        self.assertEqual(by_dot["111"]["yard_dots"], 3)
+        names = {r["legal_name"] for r in rows}
+        self.assertNotIn("NO NAME TRUCKING LLC", names)
+        self.assertNotIn("JOHNSON & JOHNSON LOGISTICS LINE LLC", names)
 
 
 if __name__ == "__main__":

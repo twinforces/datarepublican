@@ -12,8 +12,11 @@ For non-address slices, each detail page also breaks the cluster into
 distinct canonical_address subgroups (suite/building splits) and groups
 DOT carriers by street address.
 
-DOT matching is **physical only** (`dot_carrier_phy`). Mailing
-(`dot_carrier_mail`) is not counted for stacks — see dot_policy.py.
+DOT matching is **physical only** (`dot_carrier_phy`) unless
+`--include-mail`. Mailing (`dot_carrier_mail`) is not counted for stacks
+by default — see dot_policy.py. Mail mills (traffic-school / CDL paper
+drops) never rank on phy-only, so `--cluster-key` + `--include-mail`
+writes that one page.
 
 Spec: address_cluster_report.md
 
@@ -265,11 +268,32 @@ def resolve_slice_mode(
     return mode
 
 
+def _dot_type_sql(include_mail: bool, col: str = "address_type") -> str:
+    if include_mail:
+        return (
+            f"{col} IN ('dot_carrier_phy', 'dot_carrier_mail')"
+        )
+    return f"{col} = 'dot_carrier_phy'"
+
+
+def _cluster_key_filter_sql(cluster_keys: list[str] | None) -> str:
+    if not cluster_keys:
+        return ""
+    inner = ", ".join(
+        "'" + str(k).replace("'", "''") + "'" for k in cluster_keys if k
+    )
+    if not inner:
+        return ""
+    return f"AND b.cluster_key IN ({inner})"
+
+
 def build_cluster_sql(
     slice_by: str,
     conn: duckdb.DuckDBPyConnection | None = None,
     *,
     lat_long: bool = False,
+    include_mail: bool = False,
+    cluster_keys: list[str] | None = None,
 ) -> str:
     mode = resolve_slice_mode(slice_by, conn, lat_long=lat_long)
     key = mode["key_expr"]
@@ -319,7 +343,7 @@ base AS (
         COUNT(*) AS total_rows,
         COUNT(DISTINCT address_type) AS multi_type_count,
         LIST(DISTINCT address_type ORDER BY address_type) AS address_types,
-        SUM(CASE WHEN address_type = 'dot_carrier_phy' THEN 1 ELSE 0 END)::BIGINT AS dot_carrier_count,
+        SUM(CASE WHEN {_dot_type_sql(include_mail)} THEN 1 ELSE 0 END)::BIGINT AS dot_carrier_count,
         SUM(CASE WHEN address_type = 'charity' THEN 1 ELSE 0 END)::BIGINT AS charity_count,
         SUM(CASE WHEN address_type = 'grant' THEN 1 ELSE 0 END)::BIGINT AS grant_count,
         SUM(CASE WHEN address_type = 'officer' THEN 1 ELSE 0 END)::BIGINT AS officer_count,
@@ -353,7 +377,7 @@ dot_active AS (
         SUM(CASE WHEN d.status_code = 'A' THEN COALESCE(d.power_units, 0) ELSE 0 END)::BIGINT AS active_power_units
     FROM keyed k
     INNER JOIN dot_carriers d ON d.id = k.owner_id
-        AND k.address_type = 'dot_carrier_phy'
+        AND {_dot_type_sql(include_mail, "k.address_type")}
     GROUP BY k.cluster_key
 )
 SELECT
@@ -377,9 +401,10 @@ FROM base b
 LEFT JOIN charity_signals cs ON cs.cluster_key = b.cluster_key
 LEFT JOIN dot_active da ON da.cluster_key = b.cluster_key
 WHERE
-    -- Phy carriers only; rank (DOT records, then address types) + LIMIT select the suite.
+    -- Phy carriers only unless --include-mail. Rank + LIMIT select the suite.
     -- Optional legacy floors (0 = off). Active PUs stay a display column.
     b.dot_carrier_count > 0
+    {_cluster_key_filter_sql(cluster_keys)}
     AND (? <= 0 OR b.multi_type_count >= ?)
     AND (? <= 0 OR b.dot_carrier_count >= ?)
     AND (
@@ -505,8 +530,16 @@ def fetch_clusters(
     limit: int,
     *,
     lat_long: bool = False,
+    include_mail: bool = False,
+    cluster_keys: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    sql = build_cluster_sql(slice_by, conn, lat_long=lat_long)
+    sql = build_cluster_sql(
+        slice_by,
+        conn,
+        lat_long=lat_long,
+        include_mail=include_mail,
+        cluster_keys=cluster_keys,
+    )
     rows = conn.execute(
         sql,
         [
@@ -687,20 +720,27 @@ def fetch_grants(
 
 
 def fetch_dot_carriers(
-    conn, slice_by: str, cluster_key: str, top_n: int, *, lat_long: bool = False
+    conn,
+    slice_by: str,
+    cluster_key: str,
+    top_n: int,
+    *,
+    lat_long: bool = False,
+    include_mail: bool = False,
 ) -> list[dict]:
     key_expr, where, gjoin = _member_filter_sql(slice_by, conn, lat_long=lat_long)
+    type_sql = _dot_type_sql(include_mail, "a.address_type")
     rows = conn.execute(
         f"""
         SELECT DISTINCT
             d.dot_number, d.legal_name, d.dba_name, d.status_code, d.power_units, d.phone,
-            a.canonical_address
+            a.canonical_address, a.address_type
         FROM Addresses a
         {gjoin}
         JOIN dot_carriers d ON d.id = a.owner_id
         WHERE ({key_expr}) = ?
           AND ({where})
-          AND a.address_type = 'dot_carrier_phy'
+          AND {type_sql}
         ORDER BY d.power_units DESC NULLS LAST, d.legal_name
         LIMIT ?
         """,
@@ -711,8 +751,9 @@ def fetch_dot_carriers(
             "dot_number": dot, "legal_name": legal, "dba_name": dba,
             "status_code": status, "power_units": pu, "phone": phone,
             "canonical_address": (canon or "").strip() or "(no street address)",
+            "address_type": atype,
         }
-        for dot, legal, dba, status, pu, phone, canon in rows
+        for dot, legal, dba, status, pu, phone, canon, atype in rows
     ]
 
 
@@ -722,6 +763,7 @@ def fetch_address_subgroups(
     cluster_key: str,
     *,
     lat_long: bool = False,
+    include_mail: bool = False,
     max_addresses: int = 200,
 ) -> list[dict]:
     """Distinct canonical_address breakdown inside a non-address cluster.
@@ -749,7 +791,7 @@ def fetch_address_subgroups(
                 COUNT(*)::BIGINT AS total_rows,
                 COUNT(DISTINCT address_type)::BIGINT AS multi_type_count,
                 LIST(DISTINCT address_type ORDER BY address_type) AS address_types,
-                SUM(CASE WHEN address_type = 'dot_carrier_phy'
+                SUM(CASE WHEN {_dot_type_sql(include_mail)}
                          THEN 1 ELSE 0 END)::BIGINT AS dot_carrier_count,
                 SUM(CASE WHEN address_type = 'charity' THEN 1 ELSE 0 END)::BIGINT AS charity_count,
                 SUM(CASE WHEN address_type = 'grant' THEN 1 ELSE 0 END)::BIGINT AS grant_count,
@@ -873,6 +915,8 @@ def write_report(
     include_grants: bool,
     *,
     lat_long: bool = False,
+    include_mail: bool = False,
+    cluster_keys: list[str] | None = None,
 ) -> int:
     if slice_by not in SLICE_MODES:
         raise ValueError(f"Unknown slice-by {slice_by!r}; choose from {list(SLICE_MODES)}")
@@ -916,6 +960,8 @@ def write_report(
             require_grift_signal,
             max_clusters,
             lat_long=lat_long,
+            include_mail=include_mail,
+            cluster_keys=cluster_keys,
         )
         if not clusters_raw:
             print("No clusters matched selection criteria.")
@@ -929,7 +975,12 @@ def write_report(
             detail_file = f"{slug}.html"
 
             dot_carriers_full = fetch_dot_carriers(
-                conn, slice_by, key, 9999, lat_long=lat_long
+                conn,
+                slice_by,
+                key,
+                9999,
+                lat_long=lat_long,
+                include_mail=include_mail,
             )
             attach_sms(dot_carriers_full, sms_by_dot)
             c.update(sms_cluster_totals(dot_carriers_full))
@@ -943,6 +994,15 @@ def write_report(
                 slice_by == "colocator" and key.upper().startswith("PO:")
             )
 
+            c["include_mail"] = include_mail
+            c["dot_phy_count"] = sum(
+                1 for d in dot_carriers_full
+                if d.get("address_type") == "dot_carrier_phy"
+            )
+            c["dot_mail_count"] = sum(
+                1 for d in dot_carriers_full
+                if d.get("address_type") == "dot_carrier_mail"
+            )
             c["dot_active_count"] = active_count
             c["dot_inactive_count"] = inactive_count
             c["dot_active_power_units"] = active_power
@@ -987,7 +1047,12 @@ def write_report(
                 else []
             )
             dot_carriers_display = fetch_dot_carriers(
-                conn, slice_by, key, top_n, lat_long=lat_long
+                conn,
+                slice_by,
+                key,
+                top_n,
+                lat_long=lat_long,
+                include_mail=include_mail,
             )
             attach_sms(dot_carriers_display, sms_by_dot)
 
@@ -1009,7 +1074,11 @@ def write_report(
             address_groups_sorted = group_dot_by_address(dot_carriers_full)
             if slice_by != "address":
                 address_subgroups = fetch_address_subgroups(
-                    conn, slice_by, key, lat_long=lat_long
+                    conn,
+                    slice_by,
+                    key,
+                    lat_long=lat_long,
+                    include_mail=include_mail,
                 )
             c["distinct_address_count"] = (
                 len(address_subgroups)
@@ -1090,6 +1159,9 @@ def write_report(
                 "canonical_address": c.get("canonical_address"),
                 "suspicion_score": c.get("suspicion_score"),
                 "dot_carrier_count": c.get("dot_carrier_count"),
+                "dot_phy_count": c.get("dot_phy_count"),
+                "dot_mail_count": c.get("dot_mail_count"),
+                "include_mail": include_mail,
                 "active_power_units": c.get("dot_active_power_units"),
                 "inactive_power_units": c.get("dot_inactive_power_units"),
                 "sms_fatalities": c.get("sms_fatalities"),
@@ -1284,6 +1356,19 @@ def main():
     )
     parser.add_argument("--no-officers", action="store_true")
     parser.add_argument("--no-grants", action="store_true")
+    parser.add_argument(
+        "--include-mail",
+        action="store_true",
+        help="Count dot_carrier_mail in stacks and carrier tables. "
+        "Default ranking is phy-only (see dot_policy.py).",
+    )
+    parser.add_argument(
+        "--cluster-key",
+        action="append",
+        dest="cluster_keys",
+        help="Write only this cluster key (repeatable). Use with --include-mail "
+        "for mail-drop mills that never rank on phy.",
+    )
     args = parser.parse_args()
 
     if args.lat_long and args.slice_by != "colocator":
@@ -1313,6 +1398,8 @@ def main():
         include_officers=not args.no_officers,
         include_grants=not args.no_grants,
         lat_long=args.lat_long,
+        include_mail=args.include_mail,
+        cluster_keys=args.cluster_keys,
     )
 
 

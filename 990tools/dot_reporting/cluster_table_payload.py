@@ -604,6 +604,11 @@ def build_detail_tables(
                         f'title="Filter to this phone">{_esc(ph_disp)}</button>'
                     ),
                     "status": status or "—",
+                    "footprint": (
+                        "mail"
+                        if r.get("address_type") == "dot_carrier_mail"
+                        else "phy"
+                    ),
                     "power_units": pu if pu is not None else None,
                     "address": street,
                     "address_html": linkify_zip_codes(street),
@@ -646,6 +651,11 @@ def build_detail_tables(
                         else _esc(ph_disp)
                     ),
                     "status": status or "—",
+                    "footprint": (
+                        "mail"
+                        if r.get("address_type") == "dot_carrier_mail"
+                        else "phy"
+                    ),
                     "power_units": pu if pu is not None else None,
                     "address": street,
                     "address_html": linkify_zip_codes(street),
@@ -691,6 +701,11 @@ def build_detail_tables(
             },
             {"id": "address", "header": "Street"},
         ]
+        if any(r.get("footprint") == "mail" for r in carriers_flat):
+            carrier_cols.insert(
+                4,
+                {"id": "footprint", "header": "Phy/mail"},
+            )
         if any("fatalities" in r for r in carriers_flat):
             carrier_cols.extend(
                 [

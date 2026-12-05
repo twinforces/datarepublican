@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Rogues gallery: FMCSA SMS harm stacked at a physical DOT colocator.
 
-Join `dot_carrier_phy` Addresses.colocator (LL: only) to SMS crash / inspection /
-BASIC rows by USDOT number.
+Join Addresses.colocator to SMS crash / inspection / BASIC by USDOT.
+Yards are `dot_carrier_phy` `LL:` pins. PO Boxes are well-formed
+`PO:box:zip5` on phy or mail (the paperwork address the yard gallery drops).
 
 Volume rank: fatalities, then crashes, then OOS, then BASIC-alert carriers.
 Rate rank: one rotten apple stains the yard, on an expected-fatality scale.
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -80,6 +82,54 @@ FAT_PER_BASIC = FAT_PER_FLAG
 FAT_PER_MAINT = FAT_PER_FLAG_CAT["maint"]
 FAT_PER_UNSAFE = FAT_PER_FLAG_CAT["unsafe"]
 
+# Yards = MCS-150 physical pin. PO Boxes = the mailbox the yard list drops.
+FOOTPRINT_YARD = (
+    "a.address_type = 'dot_carrier_phy'\n"
+    "      AND a.colocator LIKE 'LL:%'\n"
+    "      AND TRIM(a.colocator) != ''"
+)
+FOOTPRINT_POBOX = (
+    "a.address_type IN ('dot_carrier_phy', 'dot_carrier_mail')\n"
+    "      AND regexp_matches(CAST(a.colocator AS VARCHAR), "
+    "'^PO:[^:]+:[0-9]{5}$')"
+)
+
+# MCS-150 "blank identity": ID-document placeholders and doubled given names
+# (HAROLD HAROLD). Not "X & X LLC" family firms.
+BLANK_PLACEHOLDER_RE = (
+    r"NO GIVEN NAME|NO NAME GIVEN|NONE NONE|NO FIRST NAME"
+)
+# Officer field also uses a bare "NO NAME". Do not put that on legal_name —
+# it would swallow "NO NAME TRUCKING LLC" brands.
+BLANK_OFFICER_RE = BLANK_PLACEHOLDER_RE + r"|\bNO NAME\b"
+BLANK_STOP_TOKENS = (
+    "TRUCKING",
+    "TRANSPORT",
+    "LOGISTICS",
+    "EXPRESS",
+    "SERVICES",
+    "COMPANY",
+    "ENTERPRISES",
+    "HOLDINGS",
+    "GROUP",
+    "CONSTRUCTION",
+    "TRUCK",
+    "NATURAL",
+    "TWENTY",
+    "ELEVEN",
+    "SEVEN",
+    "FIFTY",
+    "NINER",
+    "XOOM",
+    "BORA",
+    "DUCK",
+    "ROUND",
+    "TEST",
+    "LLC",
+    "INC",
+    "LTD",
+)
+
 def term(label: str, key: str) -> str:
     return f'<span class="term" title="{esc(TERMS[key])}">{esc(label)}</span>'
 
@@ -120,9 +170,7 @@ WITH phy AS (
         d.phone
     FROM Addresses a
     JOIN dot_carriers d ON d.id = a.owner_id
-    WHERE a.address_type = 'dot_carrier_phy'
-      AND a.colocator LIKE 'LL:%'
-      AND TRIM(a.colocator) != ''
+    WHERE {footprint_where}
 ),
 sms AS (
     SELECT * FROM ({sms_per_dot}) sms_inner
@@ -248,6 +296,15 @@ ORDER BY fatalities DESC, crashes DESC, oos_inspections DESC,
 LIMIT ?
 """
 
+BY_KEY_TAIL = """
+SELECT
+    *,
+    extra_identities * worst_fatalities AS stack_score,
+    {spoil_rate} AS spoil_rate,
+    spoil_in * GREATEST(phy_carriers, 1)::DOUBLE AS mill_score
+FROM clustered
+"""
+
 RATE_TAIL = """
 SELECT
     *,
@@ -361,9 +418,15 @@ def _sql_kwargs(
     w_flag: float = FAT_PER_FLAG,
     w_oos: float = FAT_PER_OOS,
     w_flags: dict[str, float] | None = None,
+    footprint: str = "yard",
 ) -> dict:
     w_flags = w_flags or FAT_PER_FLAG_CAT
+    if footprint == "pobox":
+        footprint_where = FOOTPRINT_POBOX
+    else:
+        footprint_where = FOOTPRINT_YARD
     return dict(
+        footprint_where=footprint_where,
         dot_norm=normalize_dot_sql("d.dot_number"),
         sms_per_dot=sms_per_dot_sql(),
         phone_norm=census_phone_norm_sql("phone"),
@@ -392,9 +455,37 @@ def cluster_sql(
     w_flag: float = FAT_PER_FLAG,
     w_oos: float = FAT_PER_OOS,
     w_flags: dict[str, float] | None = None,
+    footprint: str = "yard",
 ) -> str:
-    kw = _sql_kwargs(w_crash=w_crash, w_flag=w_flag, w_oos=w_oos, w_flags=w_flags)
+    kw = _sql_kwargs(
+        w_crash=w_crash, w_flag=w_flag, w_oos=w_oos, w_flags=w_flags,
+        footprint=footprint,
+    )
     return CLUSTER_SQL.format(**kw) + VOLUME_TAIL.format(**kw)
+
+
+def cluster_sql_for_keys(
+    keys: list[str],
+    w_crash: float = FAT_PER_CRASH,
+    w_flag: float = FAT_PER_FLAG,
+    w_oos: float = FAT_PER_OOS,
+    w_flags: dict[str, float] | None = None,
+    footprint: str = "yard",
+) -> str:
+    """Full phy_roster for named colocators, including 0-harm yards."""
+    kw = _sql_kwargs(
+        w_crash=w_crash, w_flag=w_flag, w_oos=w_oos, w_flags=w_flags,
+        footprint=footprint,
+    )
+    in_list = ", ".join(
+        "'" + str(k).replace("'", "''") + "'" for k in keys if k
+    )
+    if not in_list:
+        in_list = "NULL"
+    kw["footprint_where"] = (
+        kw["footprint_where"] + f"\n      AND a.colocator IN ({in_list})"
+    )
+    return CLUSTER_SQL.format(**kw) + BY_KEY_TAIL.format(**kw)
 
 
 def stack_sql(
@@ -402,8 +493,12 @@ def stack_sql(
     w_flag: float = FAT_PER_FLAG,
     w_oos: float = FAT_PER_OOS,
     w_flags: dict[str, float] | None = None,
+    footprint: str = "yard",
 ) -> str:
-    kw = _sql_kwargs(w_crash=w_crash, w_flag=w_flag, w_oos=w_oos, w_flags=w_flags)
+    kw = _sql_kwargs(
+        w_crash=w_crash, w_flag=w_flag, w_oos=w_oos, w_flags=w_flags,
+        footprint=footprint,
+    )
     return CLUSTER_SQL.format(**kw) + STACK_TAIL.format(**kw)
 
 
@@ -412,8 +507,12 @@ def rate_sql(
     w_flag: float = FAT_PER_FLAG,
     w_oos: float = FAT_PER_OOS,
     w_flags: dict[str, float] | None = None,
+    footprint: str = "yard",
 ) -> str:
-    kw = _sql_kwargs(w_crash=w_crash, w_flag=w_flag, w_oos=w_oos, w_flags=w_flags)
+    kw = _sql_kwargs(
+        w_crash=w_crash, w_flag=w_flag, w_oos=w_oos, w_flags=w_flags,
+        footprint=footprint,
+    )
     return CLUSTER_SQL.format(**kw) + RATE_TAIL.format(**kw)
 
 
@@ -522,14 +621,478 @@ PAGE_CSS = """
 
 
 def maps_url(c: dict) -> str:
-    lat, lon = c.get("latitude"), c.get("longitude")
     addr = c.get("canonical_address") or c.get("cluster_key") or ""
+    key = str(c.get("cluster_key") or "")
+    if key.upper().startswith("PO:"):
+        return (
+            f"https://www.google.com/maps/search/?api=1&query="
+            f"{quote_plus(str(addr))}&zoom=17"
+        )
+    lat, lon = c.get("latitude"), c.get("longitude")
     if lat is not None and lon is not None:
         try:
             return f"https://www.google.com/maps?q={float(lat)},{float(lon)}"
         except (TypeError, ValueError):
             pass
     return f"https://www.google.com/maps/search/?api=1&query={quote_plus(str(addr))}&zoom=17"
+
+
+def gallery_nav() -> str:
+    return (
+        '<p class="meta">'
+        '<a href="../master_index.html">All reports</a> · '
+        '<a href="index.html">Volume</a> · '
+        '<a href="poboxes.html">PO Boxes</a> · '
+        '<a href="blanks.html">Blank identity</a> · '
+        '<a href="rates.html">Harm / PU</a> · '
+        '<a href="stacks.html">Identity farms</a>'
+        "</p>"
+    )
+
+
+_GALLERY_NAV_RE = re.compile(
+    r'<p class="meta">\s*<a href="../master_index.html">All reports</a>.*?</p>',
+    re.DOTALL,
+)
+
+
+def patch_gallery_nav(out_dir: Path) -> int:
+    """Rewrite the Rogues nav on sibling pages so --only blanks still links."""
+    n = 0
+    nav = gallery_nav()
+    for name in ("index.html", "poboxes.html", "rates.html", "stacks.html"):
+        path = out_dir / name
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8")
+        new, hits = _GALLERY_NAV_RE.subn(nav, text, count=1)
+        if hits:
+            path.write_text(new, encoding="utf-8")
+            n += 1
+    return n
+
+
+def leaflet_embed_html(points: list[dict], *, height: int = 440) -> str:
+    from mako.lookup import TemplateLookup
+
+    payload = {
+        "rootId": "leaflet-map",
+        "height": int(height),
+        "points": points,
+        "maxZoom": 12,
+    }
+    js = json.dumps(payload, ensure_ascii=True, default=str).replace("</", "<\\/")
+    lookup = TemplateLookup(
+        directories=[str(SCRIPT_DIR / "templates")],
+        input_encoding="utf-8",
+    )
+    boot = lookup.get_template("partials/leaflet_map.mako").render()
+    return (
+        '<section class="leaflet-map-section">'
+        "<h2>Physical pins</h2>"
+        '<p class="meta">MCS-150 physical lat/lon. Marker size/color = how many '
+        "blank-identity USDOTs share the pin. Double-click opens Google Maps.</p>"
+        '<div id="leaflet-map" class="leaflet-map-wrap"></div>'
+        "</section>\n"
+        f"<script>window.__LEAFLET_MAP__ = {js};</script>\n"
+        f"{boot}\n"
+    )
+
+
+def census_csv_for_db(db_path: str) -> Path | None:
+    """Company Census next to the DuckDB file. Officer names are not ingested."""
+    if not db_path or db_path == ":memory:":
+        return None
+    try:
+        parent = Path(db_path).expanduser().resolve().parent
+    except OSError:
+        return None
+    cand = parent / "cms_data" / "dot" / "company_census.csv"
+    return cand if cand.is_file() else None
+
+
+def _officer_src_sql(census_csv: str | None) -> str:
+    if not census_csv:
+        return """
+officer_src AS (
+  SELECT
+    CAST(NULL AS VARCHAR) AS dn,
+    CAST(NULL AS VARCHAR) AS officer_name,
+    FALSE AS officer_placeholder
+  WHERE FALSE
+),
+"""
+    path = str(census_csv).replace("'", "''")
+    nd = normalize_dot_sql("DOT_NUMBER")
+    return f"""
+officer_src AS (
+  SELECT
+    {nd} AS dn,
+    NULLIF(TRIM(COALESCE(COMPANY_OFFICER_1, COMPANY_OFFICER_2, '')), '')
+      AS officer_name,
+    regexp_matches(
+      upper(
+        COALESCE(COMPANY_OFFICER_1, '') || ' ' || COALESCE(COMPANY_OFFICER_2, '')
+      ),
+      '{BLANK_OFFICER_RE}'
+    ) AS officer_placeholder
+  FROM read_csv_auto(
+    '{path}', header=true, ignore_errors=true, sample_size=20000
+  )
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY {nd} ORDER BY COMPANY_OFFICER_1 NULLS LAST
+  ) = 1
+),
+"""
+
+
+def blank_identity_sql(census_csv: str | None = None) -> str:
+    stop = ", ".join(f"'{t}'" for t in BLANK_STOP_TOKENS)
+    return f"""
+WITH toks AS (
+  SELECT
+    d.id,
+    {normalize_dot_sql("d.dot_number")} AS dot_norm,
+    d.dot_number,
+    d.legal_name,
+    d.dba_name,
+    d.status_code,
+    d.power_units,
+    d.phone,
+    d.add_date,
+    d.mcs150_date,
+    list_filter(
+      string_split(
+        regexp_replace(upper(trim(d.legal_name)), '[^A-Z0-9 ]+', ' '),
+        ' '
+      ),
+      x -> x <> ''
+    ) AS toks
+  FROM dot_carriers d
+),
+{_officer_src_sql(census_csv)}
+marked AS (
+  SELECT
+    t.*,
+    o.officer_name,
+    CASE
+      WHEN regexp_matches(upper(t.legal_name), '{BLANK_PLACEHOLDER_RE}')
+        THEN 'placeholder'
+      WHEN COALESCE(o.officer_placeholder, FALSE)
+        THEN 'placeholder'
+      WHEN len(t.toks) = 2
+        AND t.toks[1] = t.toks[2]
+        AND length(t.toks[1]) >= 4
+        AND position('&' IN t.legal_name) = 0
+        AND position(' AND ' IN upper(t.legal_name)) = 0
+        AND t.toks[1] NOT IN ({stop})
+        THEN 'doubled'
+      ELSE NULL
+    END AS blank_kind
+  FROM toks t
+  LEFT JOIN officer_src o ON o.dn = t.dot_norm
+),
+blanks AS (
+  SELECT * FROM marked WHERE blank_kind IS NOT NULL
+),
+phy AS (
+  SELECT owner_id, colocator, canonical_address, zip_code, latitude, longitude
+  FROM Addresses
+  WHERE address_type = 'dot_carrier_phy'
+    AND colocator LIKE 'LL:%'
+),
+sms AS (
+  SELECT * FROM ({sms_per_dot_sql()}) s
+),
+stack AS (
+  SELECT colocator, COUNT(DISTINCT owner_id) AS yard_dots
+  FROM phy
+  GROUP BY 1
+)
+SELECT
+  b.dot_number,
+  b.legal_name,
+  b.dba_name,
+  b.status_code,
+  b.power_units,
+  b.phone,
+  b.add_date,
+  b.mcs150_date,
+  b.blank_kind,
+  b.officer_name,
+  p.colocator AS cluster_key,
+  p.canonical_address,
+  p.zip_code,
+  p.latitude,
+  p.longitude,
+  COALESCE(st.yard_dots, 0) AS yard_dots,
+  COALESCE(s.fatalities, 0) AS fatalities,
+  COALESCE(s.crashes, 0) AS crashes,
+  COALESCE(s.oos_inspections, 0) AS oos_inspections,
+  COALESCE(s.basic_alert, FALSE) AS basic_alert,
+  COALESCE(s.basic_flags, 0) AS basic_flags
+FROM blanks b
+LEFT JOIN phy p ON p.owner_id = b.id
+LEFT JOIN stack st ON st.colocator = p.colocator
+LEFT JOIN sms s ON s.dot_norm = b.dot_norm
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY b.dot_number
+  ORDER BY p.colocator NULLS LAST
+) = 1
+ORDER BY b.add_date DESC NULLS LAST, fatalities DESC, b.legal_name
+"""
+
+
+def fetch_blanks(
+    con: duckdb.DuckDBPyConnection,
+    census_csv: str | Path | None = None,
+) -> list[dict]:
+    path = str(census_csv) if census_csv else None
+    cur = con.execute(blank_identity_sql(path))
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+def _blank_detail_href(r: dict) -> str:
+    key = str(r.get("cluster_key") or "")
+    if key:
+        return f"unsafe-{slug(key)}.html"
+    return ""
+
+
+def fetch_blank_clusters(
+    con: duckdb.DuckDBPyConnection,
+    blanks: list[dict],
+    *,
+    w_crash: float = FAT_PER_CRASH,
+    w_flag: float = FAT_PER_FLAG,
+    w_oos: float = FAT_PER_OOS,
+    w_flags: dict[str, float] | None = None,
+) -> list[dict]:
+    """Colocator pages for every blank-identity LL pin, including 1-USDOT yards."""
+    keys: list[str] = []
+    seen: set[str] = set()
+    for r in blanks:
+        k = str(r.get("cluster_key") or "")
+        if k and k not in seen:
+            seen.add(k)
+            keys.append(k)
+    if not keys:
+        return []
+    return fetch_clusters(
+        con,
+        None,
+        sql=cluster_sql_for_keys(
+            keys, w_crash=w_crash, w_flag=w_flag, w_oos=w_oos, w_flags=w_flags
+        ),
+    )
+
+
+def _blank_map_points(rows: list[dict]) -> list[dict]:
+    by_pin: dict[tuple[float, float], list[dict]] = {}
+    for r in rows:
+        try:
+            lat, lon = float(r["latitude"]), float(r["longitude"])
+        except (TypeError, ValueError):
+            continue
+        by_pin.setdefault((lat, lon), []).append(r)
+    points = []
+    for (lat, lon), group in by_pin.items():
+        bits = []
+        for r in group[:12]:
+            name = esc(r.get("legal_name") or "")
+            officer = esc(r.get("officer_name") or "")
+            dot = esc(r.get("dot_number") or "")
+            officer_bit = f" / {officer}" if officer and officer != name else ""
+            bits.append(f"{name}{officer_bit} (#{dot})")
+        extra = len(group) - 12
+        if extra > 0:
+            bits.append(f"… +{extra} more")
+        addr = esc(group[0].get("canonical_address") or "")
+        maps = maps_url(group[0])
+        detail = _blank_detail_href(group[0])
+        extra_links = (
+            f'<br><a href="{esc(maps)}" target="_blank" rel="noopener">map</a>'
+        )
+        if detail:
+            extra_links += f' · <a href="{esc(detail)}">Detail →</a>'
+        points.append(
+            {
+                "lat": lat,
+                "lon": lon,
+                "metric": len(group),
+                "kind": "ll",
+                "href": detail or maps,
+                "popup_html": (
+                    f"<strong>{addr}</strong><br>"
+                    f"{len(group)} blank-identity USDOT"
+                    f"{'s' if len(group) != 1 else ''}"
+                    f" · {_n(group[0], 'yard_dots')} at yard<br>"
+                    + "<br>".join(bits)
+                    + extra_links
+                ),
+            }
+        )
+    return points
+
+
+def build_blanks_table(rows: list[dict]) -> dict:
+    out = []
+    for i, r in enumerate(rows, 1):
+        addr = r.get("canonical_address") or r.get("cluster_key") or ""
+        maps = maps_url(r) if (r.get("latitude") is not None or addr) else ""
+        addr_html = linkify_zip_codes(addr) if addr else "—"
+        if maps:
+            addr_html += (
+                f' · <a href="{esc(maps)}" target="_blank" rel="noopener">map</a>'
+            )
+        kind = r.get("blank_kind") or ""
+        kind_label = "placeholder" if kind == "placeholder" else "doubled name"
+        add = r.get("add_date")
+        add_s = add.isoformat() if hasattr(add, "isoformat") else (str(add)[:10] if add else "")
+        detail = _blank_detail_href(r)
+        if detail:
+            detail_html = f'<a href="{esc(detail)}">Detail →</a>'
+            name = r.get("legal_name") or ""
+            name_html = f'<a href="{esc(detail)}">{esc(name)}</a>'
+        else:
+            detail_html = "—"
+            name_html = esc(r.get("legal_name") or "")
+        out.append(
+            {
+                "rank": i,
+                "dot": str(r.get("dot_number") or ""),
+                "dot_html": _dot_link_html(r.get("dot_number")),
+                "legal_name": r.get("legal_name") or "",
+                "legal_name_html": name_html,
+                "officer": r.get("officer_name") or "",
+                "dba": r.get("dba_name") or "",
+                "status": r.get("status_code") or "",
+                "kind": kind,
+                "kind_html": esc(kind_label),
+                "add_date": add_s,
+                "pu": _n(r, "power_units"),
+                "yard": _n(r, "yard_dots"),
+                "fatalities": _n(r, "fatalities"),
+                "crashes": _n(r, "crashes"),
+                "oos": _n(r, "oos_inspections"),
+                "basic": _n(r, "basic_flags"),
+                "phone": r.get("phone") or "",
+                "address": addr,
+                "address_html": addr_html,
+                "detail_html": detail_html,
+            }
+        )
+    columns = [
+        _col("add_date", "Added"),
+        _col("kind_html", "Kind"),
+        _col("dot_html", "USDOT", sortable=False),
+        _col("legal_name", "Legal name"),
+        _col("officer", "Officer"),
+        _col("dba", "DBA"),
+        _col("status", "St"),
+        _col("pu", "PU"),
+        _col("yard", "Yard DOT#"),
+        _col("fatalities", "Fat"),
+        _col("crashes", "Crash"),
+        _col("oos", "OOS"),
+        _col("basic", "BASIC #"),
+        _col("address", "Phy address"),
+        _col("phone", "Phone"),
+        _col("detail_html", "", sortable=False),
+    ]
+    return {
+        "rows": out,
+        "columns": columns,
+        "pageSize": 50,
+        "initialSort": [
+            {"id": "add_date", "desc": True},
+            {"id": "fatalities", "desc": True},
+        ],
+    }
+
+
+def render_blanks(
+    rows: list[dict],
+    *,
+    generated_at: str,
+    db_path: str,
+    assets: str,
+) -> str:
+    payload = build_blanks_table(rows)
+    points = _blank_map_points(rows)
+    n_pin = len(points)
+    n_ph = sum(1 for r in rows if r.get("blank_kind") == "placeholder")
+    n_dbl = sum(1 for r in rows if r.get("blank_kind") == "doubled")
+    blurb = (
+        "MCS-150 legal names or company officers that look like a blank ID field: "
+        f"{esc('NO GIVEN NAME')} / {esc('NO NAME GIVEN')} / {esc('NONE NONE')} / "
+        f"{esc('NO NAME')} "
+        f"({n_ph:,} placeholder) and doubled given names like "
+        f"{esc('HAROLD HAROLD')} ({n_dbl:,} doubled). "
+        f"{esc('X & X LLC')} family firms are dropped. "
+        "Officer placeholders live on COMPANY_OFFICER in the census; "
+        "legal-name brands like NO NAME TRUCKING stay off this list. "
+        "This is paperwork identity, not the death ranking. "
+        "Detail is the colocator page (every carrier at that pin). "
+        "Rows with no physical pin have Search Carriers / SAFER only. "
+        "Default sort is newest USDOT. SMS harm is shown when it exists."
+    )
+    noscript = []
+    for r in payload["rows"]:
+        noscript.append(
+            "<tr>"
+            f"<td>{esc(r['add_date'])}</td>"
+            f"<td>{r['kind_html']}</td>"
+            f"<td>{r['dot_html']}</td>"
+            f"<td>{r['legal_name_html']}</td>"
+            f"<td>{esc(r['officer'])}</td>"
+            f"<td>{esc(r['dba'])}</td>"
+            f"<td>{esc(r['status'])}</td>"
+            f"<td class='n'>{int(r['pu']):,}</td>"
+            f"<td class='n'>{int(r['yard']):,}</td>"
+            f"<td class='n'>{int(r['fatalities']):,}</td>"
+            f"<td>{r['address_html']}</td>"
+            f"<td>{r['detail_html']}</td>"
+            "</tr>"
+        )
+    map_html = leaflet_embed_html(points) if points else "<p class='meta'>No LL pins.</p>"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>DOT blank identity — {esc(generated_at[:10])}</title>
+  <style>
+{PAGE_CSS}
+  </style>
+</head>
+<body>
+  {gallery_nav()}
+  <h1>DOT blank identity</h1>
+  <p class="meta">Generated {esc(generated_at)} · {esc(db_path)} ·
+     {len(rows):,} USDOTs · {n_pin:,} pins</p>
+  <p>{blurb}</p>
+  {map_html}
+  <div id="ts-table-root" class="ts-table-root"></div>
+  <noscript>
+  <table>
+    <thead><tr>
+      <th>Added</th><th>Kind</th><th>USDOT</th><th>Legal name</th>
+      <th>Officer</th>
+      <th>DBA</th><th>St</th><th>PU</th><th>Yard</th><th>Fat</th><th>Address</th><th></th>
+    </tr></thead>
+    <tbody>
+      {"".join(noscript)}
+    </tbody>
+  </table>
+  </noscript>
+  <script>
+    window.__CLUSTER_TABLE__ = {_table_json(payload)};
+  </script>
+{assets}
+</body>
+</html>
+"""
 
 
 def tanstack_assets_html() -> str:
@@ -756,15 +1319,9 @@ def render_index(
 ) -> str:
     stack_view = kind == "stack"
     rate_view = kind == "rate"
+    pobox_view = kind == "pobox"
     payload = build_index_table(clusters, kind=kind)
-    nav = (
-        '<p class="meta">'
-        '<a href="../master_index.html">All reports</a> · '
-        '<a href="index.html">Volume</a> · '
-        '<a href="rates.html">Harm / PU</a> · '
-        '<a href="stacks.html">Identity farms</a>'
-        "</p>"
-    )
+    nav = gallery_nav()
     if stack_view:
         title = "DOT identity farms / mill × harm"
         blurb = (
@@ -842,6 +1399,47 @@ def render_index(
                 f"<td class='n'>{int(r['power_units']):,}</td>"
                 f"<td>{r['address_html']}</td>"
                 f"<td class='n'>{int(r['phy']):,}</td>"
+                f"<td>{r['detail_html']}</td>"
+                "</tr>"
+            )
+    elif pobox_view:
+        title = "DOT unsafe PO Boxes"
+        blurb = (
+            "These 100 PO Boxes have the most crash deaths in the SMS window "
+            f"(then {term('crashes', 'crashes')}, {term('OOS', 'oos')}, "
+            f"{term('BASIC', 'basic')}). Volume is MCS-150 physical yards "
+            f"({term('Phy DOT#', 'phy')} on an {esc('LL:')} pin). This list is the "
+            "paperwork address — well-formed "
+            f"{esc('PO:box:zip')} on phy or mail, unique USDOT per box. "
+            "Default sort is body count (fleet mail drops). "
+            f"{term('Apple/PU', 'spoil_in')} is the score per truck of the worst "
+            "USDOT at the box. Click that header to float 1-truck mass-casualty "
+            "events that only list a mailbox. "
+            f"{term('Mill×harm', 'mill_score')} is Apple/PU × USDOT names on the box. "
+            "Table: sort, search, pagination (TanStack)."
+        )
+        other = nav
+        noscript_heads = (
+            f"{_th('Fatalities', 'fatalities')}{_th('Address')}"
+            f"{_th('Crashes', 'crashes')}{_th('OOS', 'oos')}"
+            f"{_th('BASIC', 'basic')}{_th('Yard/PU', 'spoil_rate')}"
+            f"{_th('Apple/PU', 'spoil_in')}{_th('Mill×harm', 'mill_score')}"
+            f"{_th('Phy DOT#', 'phy')}{_th('Active PU', 'power_units')}{_th('')}"
+        )
+        noscript_rows = []
+        for r in payload["rows"]:
+            noscript_rows.append(
+                "<tr>"
+                f"<td class='n'>{int(r['fatalities']):,}</td>"
+                f"<td>{r['address_html']}</td>"
+                f"<td class='n'>{int(r['crashes']):,}</td>"
+                f"<td class='n'>{int(r['oos']):,}</td>"
+                f"<td class='n'>{int(r['basic']):,}</td>"
+                f"<td class='n'>{float(r['spoil_rate']):.4f}</td>"
+                f"<td class='n'>{float(r['spoil_in']):.4f}</td>"
+                f"<td class='n'>{float(r['mill_score']):.2f}</td>"
+                f"<td class='n'>{int(r['phy']):,}</td>"
+                f"<td class='n'>{int(r['active_pu']):,}</td>"
                 f"<td>{r['detail_html']}</td>"
                 "</tr>"
             )
@@ -964,9 +1562,7 @@ def render_detail(c: dict, *, generated_at: str, assets: str = "") -> str:
   </style>
 </head>
 <body>
-  <p><a href="../master_index.html">All reports</a> ·
-     <a href="index.html">volume</a> · <a href="rates.html">harm / PU</a> ·
-     <a href="stacks.html">identity farms / mill × harm</a></p>
+  {gallery_nav()}
   <h1>{esc(c['cluster_key'])}</h1>
   <p class="meta">{linkify_zip_codes(addr)}
      · <a href="{esc(maps)}" target="_blank" rel="noopener">map</a>
@@ -994,12 +1590,12 @@ def render_detail(c: dict, *, generated_at: str, assets: str = "") -> str:
   <h2>DOT by shared phone</h2>
   <p class="meta">Click a phone to filter the carrier list. Census phone, status, and power units sit next to SMS harm.</p>
   <div id="ts-phone-groups" class="ts-table-root"></div>
-  <h2>All physical USDOT numbers at this colocator</h2>
+  <h2>All USDOT numbers at this colocator</h2>
   <p class="meta">{term('DOT#', 'dot')} links: Search Carriers, map, MOTUS, SAFER.
      Default sort: fatalities, then power units.</p>
   <div id="ts-carriers" class="ts-table-root"></div>
   <noscript>
-  <h3>All physical USDOT numbers</h3>
+  <h3>All USDOT numbers</h3>
   <table>
     <thead>
       <tr>{_th('DOT#', 'dot')}{_th('Name')}{_th('Phone', 'phone')}{_th('Status', 'status')}
@@ -1022,9 +1618,16 @@ def render_detail(c: dict, *, generated_at: str, assets: str = "") -> str:
 
 
 def fetch_clusters(
-    con: duckdb.DuckDBPyConnection, limit: int, *, sql: str | None = None
+    con: duckdb.DuckDBPyConnection,
+    limit: int | None,
+    *,
+    sql: str | None = None,
 ) -> list[dict]:
-    rows = con.execute(sql or cluster_sql(), [limit]).fetchall()
+    q = sql or cluster_sql()
+    if limit is None:
+        rows = con.execute(q).fetchall()
+    else:
+        rows = con.execute(q, [limit]).fetchall()
     cols = [d[0] for d in con.description]
     return [dict(zip(cols, row)) for row in rows]
 
@@ -1036,6 +1639,9 @@ def write_gallery(
     db_path: str,
     stacks: list[dict] | None = None,
     rates: list[dict] | None = None,
+    poboxes: list[dict] | None = None,
+    blanks: list[dict] | None = None,
+    blank_clusters: list[dict] | None = None,
     w_crash: float = FAT_PER_CRASH,
     w_flag: float = FAT_PER_FLAG,
     w_oos: float = FAT_PER_OOS,
@@ -1048,6 +1654,9 @@ def write_gallery(
     )
     stacks = stacks or []
     rates = rates or []
+    poboxes = poboxes or []
+    blanks = blanks or []
+    blank_clusters = blank_clusters or []
     assets = tanstack_assets_html()
     (out_dir / "index.html").write_text(
         render_index(
@@ -1091,9 +1700,34 @@ def write_gallery(
         ),
         encoding="utf-8",
     )
+    (out_dir / "poboxes.html").write_text(
+        render_index(
+            poboxes,
+            generated_at=generated_at,
+            db_path=db_path,
+            kind="pobox",
+            assets=assets,
+            w_crash=w_crash,
+            w_flag=w_flag,
+            w_oos=w_oos,
+            w_flags=w_flags,
+        ),
+        encoding="utf-8",
+    )
+    (out_dir / "blanks.html").write_text(
+        render_blanks(
+            blanks,
+            generated_at=generated_at,
+            db_path=db_path,
+            assets=assets,
+        ),
+        encoding="utf-8",
+    )
     by_key: dict[str, dict] = {}
-    for c in list(clusters) + list(stacks) + list(rates):
+    for c in list(clusters) + list(stacks) + list(rates) + list(poboxes):
         by_key[c["cluster_key"]] = c
+    for c in blank_clusters:
+        by_key.setdefault(c["cluster_key"], c)
     for c in by_key.values():
         name = f"unsafe-{slug(c['cluster_key'])}.html"
         (out_dir / name).write_text(
@@ -1106,6 +1740,9 @@ def write_gallery(
         "volume_count": len(clusters),
         "stack_count": len(stacks),
         "rate_count": len(rates),
+        "pobox_count": len(poboxes),
+        "blank_count": len(blanks),
+        "blank_cluster_count": len(blank_clusters),
         "detail_count": len(by_key),
         "fat_per_crash": w_crash,
         "fat_per_flag": w_flag,
@@ -1123,9 +1760,47 @@ def main() -> None:
     parser.add_argument("--db-path", default=DEFAULT_DB)
     parser.add_argument("--out-dir", default=str(DEFAULT_OUT))
     parser.add_argument("--max-clusters", type=int, default=100)
+    parser.add_argument(
+        "--only",
+        choices=("all", "blanks"),
+        default="all",
+        help="blanks: write blanks.html only (keep other gallery pages)",
+    )
     args = parser.parse_args()
     con = duckdb.connect(args.db_path, read_only=True)
     try:
+        census_csv = census_csv_for_db(args.db_path)
+        if args.only == "blanks":
+            blanks = fetch_blanks(con, census_csv)
+            blank_clusters = fetch_blank_clusters(con, blanks)
+            out = Path(args.out_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            generated_at = datetime.now(ZoneInfo("America/Los_Angeles")).strftime(
+                "%Y-%m-%d %H:%M %Z"
+            )
+            assets = tanstack_assets_html()
+            (out / "blanks.html").write_text(
+                render_blanks(
+                    blanks,
+                    generated_at=generated_at,
+                    db_path=args.db_path,
+                    assets=assets,
+                ),
+                encoding="utf-8",
+            )
+            for c in blank_clusters:
+                name = f"unsafe-{slug(c['cluster_key'])}.html"
+                (out / name).write_text(
+                    render_detail(c, generated_at=generated_at, assets=assets),
+                    encoding="utf-8",
+                )
+            patched = patch_gallery_nav(out)
+            print(
+                f"Wrote {len(blanks)} blank-identity USDOTs + "
+                f"{len(blank_clusters)} yard details to {out / 'blanks.html'}"
+                f" (nav patched on {patched} sibling pages)"
+            )
+            return
         w_crash, w_flag, w_oos, weight_meta = measure_fatality_weights(con)
         w_flags = weight_meta.get("fat_per_flag_cat") or FAT_PER_FLAG_CAT
         volume = fetch_clusters(
@@ -1143,6 +1818,17 @@ def main() -> None:
             args.max_clusters,
             sql=rate_sql(w_crash, w_flag, w_oos, w_flags=w_flags),
         )
+        poboxes = fetch_clusters(
+            con,
+            args.max_clusters,
+            sql=cluster_sql(
+                w_crash, w_flag, w_oos, w_flags=w_flags, footprint="pobox"
+            ),
+        )
+        blanks = fetch_blanks(con, census_csv)
+        blank_clusters = fetch_blank_clusters(
+            con, blanks, w_crash=w_crash, w_flag=w_flag, w_oos=w_oos, w_flags=w_flags
+        )
     finally:
         con.close()
     write_gallery(
@@ -1151,6 +1837,9 @@ def main() -> None:
         db_path=args.db_path,
         stacks=stacks,
         rates=rates,
+        poboxes=poboxes,
+        blanks=blanks,
+        blank_clusters=blank_clusters,
         w_crash=w_crash,
         w_flag=w_flag,
         w_oos=w_oos,
@@ -1163,8 +1852,8 @@ def main() -> None:
         if float(w_flags.get(k) or 0) > 0
     )
     print(
-        f"Wrote {len(volume)} volume + {len(rates)} rate + {len(stacks)} stack "
-        f"clusters to {args.out_dir} "
+        f"Wrote {len(volume)} volume + {len(poboxes)} pobox + {len(rates)} rate "
+        f"+ {len(stacks)} stack + {len(blanks)} blank to {args.out_dir} "
         f"(w_crash={w_crash:.4f} w_oos={w_oos:.4f} {flag_s})"
     )
 
