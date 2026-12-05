@@ -35,19 +35,25 @@ from models import (
 PROMOTE_BATCH_SIZE = 15_000
 CHECKPOINT_EVERY_BATCHES = 10
 DELETE_BATCH_SIZE = 50_000
+# Below this, 50k indexed DELETE is fine (committees). Above it, COPY keep-set
+# to TSV.gz, DROP, COPY back — Addresses ART DELETE was ~500k rows/hour.
+REWRITE_DELETE_MIN_ROWS = 500_000
 
 
 FEC_BASE_URL = "https://www.fec.gov/files/bulk-downloads/"
 FEC_HEADER_URL = "https://www.fec.gov/files/bulk-downloads/data_dictionaries/{header_base}_header_file.csv"
 
 # (header_base, zip_prefix, expected_fields, raw_table, min_cycle)
-# expected_fields from FEC bulk file layouts (see grabfecdata.py / data dictionaries)
+# expected_fields = FEC header column count (cm_header_file.csv etc.).
+# The dangling-line fixer concatenates source lines until split("|") >= this.
+# Too high glues whole records: cm was 31 vs 15 (3 committees/row, ActBlue
+# and Trump National JFC vanished); indiv was 24 vs 21 (pairs).
 FEC_FILE_TYPES: Tuple[Tuple[str, str, int, str, int], ...] = (
-    ("cm", "cm", 31, "fec_raw_committees", 1978),
-    ("indiv", "indiv", 24, "fec_raw_individuals", 1980),
-    ("oth", "oth", 20, "fec_raw_committee_transactions", 1980),
+    ("cm", "cm", 15, "fec_raw_committees", 1978),
+    ("indiv", "indiv", 21, "fec_raw_individuals", 1980),
+    ("oth", "oth", 21, "fec_raw_committee_transactions", 1980),
     ("pas2", "pas2", 22, "fec_raw_pas2", 1980),
-    ("oppexp", "oppexp", 23, "fec_raw_oppexp", 2004),
+    ("oppexp", "oppexp", 25, "fec_raw_oppexp", 2004),
 )
 
 
@@ -59,6 +65,19 @@ def default_data_dir(final_dir: Optional[str] = None) -> Path:
     if final_dir:
         return Path(final_dir) / "cms_data" / "fec"
     return Path("/Volumes/Data/final/cms_data/fec")
+
+
+def parse_only_prefixes(raw: Optional[str] = None) -> Optional[set]:
+    """FEC_ONLY=cm,indiv → restrict zip prefixes. Empty → all types."""
+    text = (raw if raw is not None else os.environ.get("FEC_ONLY", "")).strip()
+    if not text:
+        return None
+    return {p.strip() for p in text.split(",") if p.strip()} or None
+
+
+def force_ingest_enabled(raw: Optional[str] = None) -> bool:
+    text = (raw if raw is not None else os.environ.get("FEC_FORCE_INGEST", "")).strip().lower()
+    return text in {"1", "true", "yes"}
 
 
 def parse_cycles(raw: str) -> Optional[List[int]]:
@@ -210,10 +229,13 @@ class FECProcessor:
 
     def _file_configs(self) -> List[FecFileConfig]:
         configs: List[FecFileConfig] = []
+        only = parse_only_prefixes()
         for cycle in self.cycles:
             yy = str(cycle)[2:]
             for header_base, zip_prefix, expected_fields, raw_table, min_cycle in FEC_FILE_TYPES:
                 if cycle < min_cycle:
+                    continue
+                if only and zip_prefix not in only:
                     continue
                 zip_name = f"{zip_prefix}{yy}.zip"
                 configs.append(
@@ -253,8 +275,15 @@ class FECProcessor:
         stale_ingest = ingest_is_stale(
             zip_path, ingest_marker_path(self.data_dir, cfg.raw_table, cfg.cycle)
         )
-        need_extract = should_reload_cycle(downloaded, stale_extract)
-        reload_cycle = need_extract or stale_ingest
+        # Shared txt names (itcont.txt) mean extract_stale is often true for
+        # the other cycle's zip. DuckDB replace follows the ingest marker only.
+        # FEC_FORCE_INGEST=1 re-promotes after a layout fix (expected_fields)
+        # even when the zip bytes have not changed.
+        if not downloaded and not stale_ingest and not force_ingest_enabled():
+            log_info(f"Skipping {cfg.zip_name}: ingest marker matches zip")
+            return None
+        need_extract = stale_extract or downloaded
+        reload_cycle = True
         if need_extract:
             log_info(f"Extracting {txt_name} from {cfg.zip_name}")
             subprocess.run(
@@ -486,31 +515,177 @@ class FECProcessor:
             return text
         return f"{fallback_year}-01-01"
 
-    def _delete_cycle(self, conn, address_type: str, owner_table: str, cycle: int) -> None:
-        """Delete one cycle in LIMIT batches. A single 29M DELETE OOMs at 8GB."""
-        addr_left = self._batched_delete(
-            conn,
-            table="Addresses",
-            pk="address_id",
-            id_select=(
-                f"SELECT a.address_id FROM Addresses a "
-                f"INNER JOIN {owner_table} o ON a.owner_id = o.id "
-                f"WHERE a.address_type = ? AND o.report_year = ?"
-            ),
-            params=(address_type, cycle),
-            label=f"Addresses {address_type} {cycle}",
+    def _delete_cycle(
+        self,
+        conn,
+        address_type: str,
+        owner_table: str,
+        cycle: int,
+        rewrite_min: Optional[int] = None,
+    ) -> None:
+        """Drop one cycle. Large slices rewrite the keep-set (COPY TSV); small use 50k DELETE.
+
+        Addresses has no report_year — cycle membership is owner_id → owner.report_year.
+        Drop addresses first while the owner year rows still exist.
+        """
+        min_n = REWRITE_DELETE_MIN_ROWS if rewrite_min is None else rewrite_min
+        addr_drop = int(
+            conn.execute(
+                f"""
+                SELECT COUNT(*) FROM Addresses a
+                INNER JOIN {owner_table} o
+                  ON CAST(a.owner_id AS VARCHAR) = CAST(o.id AS VARCHAR)
+                WHERE a.address_type = ? AND o.report_year = ?
+                """,
+                [address_type, cycle],
+            ).fetchone()[0]
+            or 0
         )
-        owner_left = self._batched_delete(
-            conn,
-            table=owner_table,
-            pk="id",
-            id_select=f"SELECT id FROM {owner_table} WHERE report_year = ?",
-            params=(cycle,),
-            label=f"{owner_table} {cycle}",
+        owner_drop = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM {owner_table} WHERE report_year = ?",
+                [cycle],
+            ).fetchone()[0]
+            or 0
         )
+
+        if addr_drop >= min_n:
+            at = self._sql_lit(address_type)
+            addr_left = self._rewrite_keep(
+                conn,
+                table="Addresses",
+                keep_sql=(
+                    f"SELECT a.* FROM Addresses a "
+                    f"WHERE a.address_type != {at} "
+                    f"OR NOT EXISTS ("
+                    f"  SELECT 1 FROM {owner_table} o "
+                    f"  WHERE CAST(o.id AS VARCHAR) = CAST(a.owner_id AS VARCHAR) "
+                    f"    AND o.report_year = {int(cycle)}"
+                    f")"
+                ),
+                label=f"Addresses {address_type} {cycle}",
+                expected_drop=addr_drop,
+            )
+        elif addr_drop:
+            addr_left = self._batched_delete(
+                conn,
+                table="Addresses",
+                pk="address_id",
+                id_select=(
+                    f"SELECT a.address_id FROM Addresses a "
+                    f"INNER JOIN {owner_table} o "
+                    f"  ON CAST(a.owner_id AS VARCHAR) = CAST(o.id AS VARCHAR) "
+                    f"WHERE a.address_type = ? AND o.report_year = ?"
+                ),
+                params=(address_type, cycle),
+                label=f"Addresses {address_type} {cycle}",
+            )
+        else:
+            addr_left = 0
+
+        if owner_drop >= min_n:
+            owner_left = self._rewrite_keep(
+                conn,
+                table=owner_table,
+                keep_sql=f"SELECT * FROM {owner_table} WHERE report_year != {int(cycle)}",
+                label=f"{owner_table} {cycle}",
+                expected_drop=owner_drop,
+            )
+        elif owner_drop:
+            owner_left = self._batched_delete(
+                conn,
+                table=owner_table,
+                pk="id",
+                id_select=f"SELECT id FROM {owner_table} WHERE report_year = ?",
+                params=(cycle,),
+                label=f"{owner_table} {cycle}",
+            )
+        else:
+            owner_left = 0
+
         log_info(
             f"  deleted cycle {cycle}: {addr_left:,} addresses, {owner_left:,} {owner_table}"
         )
+
+    @staticmethod
+    def _sql_lit(value: str) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
+    def _keep_export_path(self, table: str) -> Path:
+        raw = os.environ.get("DUCKDB_TEMP_DIRECTORY", "").strip()
+        base = Path(raw) if raw else self.data_dir
+        base.mkdir(parents=True, exist_ok=True)
+        return base / f"_fec_keep_{table}_{os.getpid()}.parquet"
+
+    def _rewrite_keep(
+        self,
+        conn,
+        *,
+        table: str,
+        keep_sql: str,
+        label: str,
+        expected_drop: int,
+    ) -> int:
+        """COPY keep rows to Parquet, load a twin table, swap. Recreate indexes.
+
+        CSV sniff treats `"` in names (PO boxes, DBA quotes) as unterminated
+        quotes and rewrites UUID columns as VARCHAR.
+        """
+        export = self._keep_export_path(table)
+        keep_name = f"{table}_keep"
+        before = int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] or 0)
+        expected_keep = before - expected_drop
+        print(
+            f"  rewrite-keep {label}: COPY {expected_keep:,} keep rows "
+            f"({expected_drop:,} drop) → {export}",
+            flush=True,
+        )
+        log_info(f"  rewrite-keep {label}: keep {expected_keep:,}, drop {expected_drop:,}")
+        indexes = conn.execute(
+            """
+            SELECT index_name, sql FROM duckdb_indexes()
+            WHERE lower(table_name) = lower(?)
+            """,
+            [table],
+        ).fetchall()
+        conn.execute("DROP VIEW IF EXISTS _fec_keep_src")
+        conn.execute(f"CREATE TEMP VIEW _fec_keep_src AS {keep_sql}")
+        try:
+            conn.execute(
+                f"COPY (SELECT * FROM _fec_keep_src) TO '{export.as_posix()}' "
+                f"(FORMAT PARQUET, COMPRESSION ZSTD)"
+            )
+        finally:
+            conn.execute("DROP VIEW IF EXISTS _fec_keep_src")
+        conn.execute(f"DROP TABLE IF EXISTS {keep_name}")
+        conn.execute(
+            f"CREATE TABLE {keep_name} AS SELECT * FROM read_parquet('{export.as_posix()}')"
+        )
+        kept = int(conn.execute(f"SELECT COUNT(*) FROM {keep_name}").fetchone()[0] or 0)
+        if kept != expected_keep:
+            conn.execute(f"DROP TABLE IF EXISTS {keep_name}")
+            export.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"rewrite-keep {label}: kept {kept:,} != expected {expected_keep:,} "
+                f"(before {before:,} drop {expected_drop:,})"
+            )
+        conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"ALTER TABLE {keep_name} RENAME TO {table}")
+        for name, sql in indexes:
+            if not sql:
+                continue
+            try:
+                conn.execute(sql)
+            except Exception as ex:
+                log_warning(f"rewrite-keep recreate {name}: {ex}")
+        conn.execute("CHECKPOINT")
+        export.unlink(missing_ok=True)
+        log_info(f"  rewrite-keep {label}: dropped {expected_drop:,}, kept {kept:,}")
+        print(
+            f"  rewrite-keep {label}: dropped {expected_drop:,}, kept {kept:,}",
+            flush=True,
+        )
+        return expected_drop
 
     def _batched_delete(
         self,

@@ -15,11 +15,11 @@ CYCLES = [str(y) for y in range(2000, 2028, 2)]   # your range — safe now
 
 # (header_base, zip_prefix, expected_fields, master_table, min_cycle)
 FILE_TYPES: List[Tuple] = [
-    ("cm",     "cm",     31, "committees",             1978),
-    ("indiv",  "indiv",  24, "individuals",            1980),
-    ("oth",    "oth",    20, "committee_transactions", 1980),
+    ("cm",     "cm",     15, "committees",             1978),
+    ("indiv",  "indiv",  21, "individuals",            1980),
+    ("oth",    "oth",    21, "committee_transactions", 1980),
     ("pas2",   "pas2",   22, "pas2",                   1980),
-    ("oppexp", "oppexp", 23, "oppexp",                 2004),   # first available
+    ("oppexp", "oppexp", 25, "oppexp",                 2004),   # first available
 ]
 
 FILES_TO_LOAD: List[Dict] = []
