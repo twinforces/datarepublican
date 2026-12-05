@@ -252,20 +252,20 @@ class AddressDeduplicationProducer(BaseProducer):
         # Use min(batch_size, max_files) if max_files is set, otherwise use batch_size
         effective_batch_size = min(self.batch_size, global_config.max_files) if global_config.max_files else self.batch_size
 
+        from address_canonicalize_processor import STREET_GEOCODING_WHERE
+
         if last_pk is None:
-            query = """
+            query = f"""
             SELECT * FROM Addresses
-            WHERE geocoding_id IS NULL
-              AND po_box IS NULL
+            WHERE {STREET_GEOCODING_WHERE}
             ORDER BY address_id ASC
             LIMIT ?
             """
             params = (effective_batch_size,)
         else:
-            query = """
+            query = f"""
             SELECT * FROM Addresses
-            WHERE geocoding_id IS NULL
-              AND po_box IS NULL
+            WHERE {STREET_GEOCODING_WHERE}
               AND address_id > ?
             ORDER BY address_id ASC
             LIMIT ?
@@ -462,11 +462,20 @@ class AddressDeduplicationProcessor(BaseProcessor):
         "CREATE INDEX IF NOT EXISTS idx_addresses_canonical ON Addresses(canonical_address)",
         "CREATE INDEX IF NOT EXISTS idx_dedup_canon_groups ON Addresses (canonical_address, address_id)",
         "CREATE INDEX IF NOT EXISTS idx_addresses_colocator ON Addresses (colocator)",
+        "CREATE INDEX IF NOT EXISTS idx_addresses_loose_colocator ON Addresses (loose_colocator)",
         "CREATE INDEX IF NOT EXISTS idx_addresses_canonical_covering ON Addresses(canonical_address, address_id, master_id, geocoding_id)",
     )
-    # Redundant with canonical + dedup_canon_groups; OOM-prone on 16GB hosts.
-    # Try once; on OOM skip without failing the address step.
-    _OPTIONAL_ADDRESS_INDEXES = frozenset({"idx_addresses_canonical_covering"})
+    # Covering is redundant. The others OOM on the 16GB host / 107M heap
+    # (SAM ingest and the XML TSV load both skipped them). Dedup still runs.
+    _OPTIONAL_ADDRESS_INDEXES = frozenset(
+        {
+            "idx_addresses_canonical_covering",
+            "idx_addresses_geocoding",
+            "idx_addresses_master_id",
+            "idx_dedup_canon_groups",
+            "idx_addresses_loose_colocator",
+        }
+    )
 
     @staticmethod
     def _emit_progress(message: str) -> None:
@@ -632,81 +641,122 @@ class AddressDeduplicationProcessor(BaseProcessor):
         ).fetchall()
         return {r[0] for r in rows if r and r[0]}
 
-    def _rebuild_address_indexes(self) -> None:
-        """Create missing Addresses indexes one-by-one with low memory + CHECKPOINT.
+    def _tune_index_conn(self, conn, mem: str, threads: int) -> None:
+        import os
 
-        Safe to re-run after OOM: IF NOT EXISTS + skip already-present names.
+        conn.execute(f"SET memory_limit='{mem}'")
+        conn.execute("SET preserve_insertion_order=false")
+        conn.execute(f"SET threads={threads}")
+        tmp = os.environ.get("DUCKDB_TEMP_DIRECTORY")
+        if tmp:
+            os.makedirs(tmp, exist_ok=True)
+            try:
+                conn.execute(f"SET temp_directory = '{tmp}'")
+            except Exception as exc:
+                log_warning(f"temp_directory unchanged ({exc})")
+
+    def _rebuild_address_indexes(self) -> None:
+        """Create missing Addresses indexes, one write session each.
+
+        Closing the connection after each CREATE (or OOM) is load-bearing:
+        a skipped OOM on the same conn leaves DuckDB at the memory cap and
+        the next index fails immediately. Safe to re-run: IF NOT EXISTS.
         """
         mem, threads = self._duckdb_mem_threads()
         step_start = time.time()
         self._emit_progress(
             f"Step 5/6: rebuilding Addresses indexes "
-            f"(memory={mem}, threads={threads}, one at a time)..."
+            f"(memory={mem}, threads={threads}, one session each)..."
         )
         with self.db_ops.acquire_write_conn() as conn:
-            conn.execute(f"SET memory_limit='{mem}'")
-            conn.execute("SET preserve_insertion_order=false")
-            conn.execute(f"SET threads={threads}")
             existing = self._existing_address_indexes(conn)
-            self._emit_progress(
-                f"  already present: {sorted(existing) or '(none)'}"
-            )
-            for idx, ddl in enumerate(self._ADDRESS_INDEX_DDL, start=1):
-                # CREATE INDEX IF NOT EXISTS idx_name ON ...
-                name = None
-                parts = ddl.split()
-                for i, p in enumerate(parts):
-                    if p.upper() == "EXISTS" and i + 1 < len(parts):
-                        name = parts[i + 1]
-                        break
-                if name and name in existing:
-                    self._emit_progress(
-                        f"  index {idx}/{len(self._ADDRESS_INDEX_DDL)} "
-                        f"{name} already exists — skip"
-                    )
-                    continue
-                idx_start = time.time()
+        self._emit_progress(
+            f"  already present: {sorted(existing) or '(none)'}"
+        )
+        for idx, ddl in enumerate(self._ADDRESS_INDEX_DDL, start=1):
+            name = None
+            parts = ddl.split()
+            for i, p in enumerate(parts):
+                if p.upper() == "EXISTS" and i + 1 < len(parts):
+                    name = parts[i + 1]
+                    break
+            if name and name in existing:
                 self._emit_progress(
-                    f"  building index {idx}/{len(self._ADDRESS_INDEX_DDL)}: {name or ddl[:60]}"
+                    f"  index {idx}/{len(self._ADDRESS_INDEX_DDL)} "
+                    f"{name} already exists — skip"
                 )
-                try:
+                continue
+            idx_start = time.time()
+            self._emit_progress(
+                f"  building index {idx}/{len(self._ADDRESS_INDEX_DDL)}: "
+                f"{name or ddl[:60]}"
+            )
+            try:
+                with self.db_ops.acquire_write_conn() as conn:
+                    self._tune_index_conn(conn, mem, threads)
+                    have = self._existing_address_indexes(conn)
+                    if name and name in have:
+                        self._emit_progress(
+                            f"  index {idx}/{len(self._ADDRESS_INDEX_DDL)} "
+                            f"{name} already exists — skip"
+                        )
+                        existing.add(name)
+                        continue
                     conn.execute(ddl)
                     self._commit_or_raise(
                         conn, f"index {idx}/{len(self._ADDRESS_INDEX_DDL)}"
                     )
-                    try:
-                        conn.execute("CHECKPOINT")
-                    except Exception as cp_exc:
-                        log_warning(f"CHECKPOINT after index {name}: {cp_exc}")
-                    existing.add(name or "")
+                existing.add(name or "")
+                self._emit_progress(
+                    f"  index {idx}/{len(self._ADDRESS_INDEX_DDL)} "
+                    f"{name} in {time.time() - idx_start:.1f}s"
+                )
+            except Exception as exc:
+                err = str(exc).lower()
+                oom = (
+                    "out of memory" in err
+                    or "failed to pin" in err
+                    or "could not allocate" in err
+                )
+                if oom:
                     self._emit_progress(
-                        f"  index {idx}/{len(self._ADDRESS_INDEX_DDL)} "
-                        f"{name} in {time.time() - idx_start:.1f}s"
+                        f"  index {name} OOM after {time.time() - idx_start:.1f}s "
+                        f"— skip (16GB host). {exc}"
                     )
-                except Exception as exc:
-                    err = str(exc).lower()
-                    oom = "out of memory" in err or "failed to pin" in err or "could not allocate" in err
-                    if oom and name in self._OPTIONAL_ADDRESS_INDEXES:
-                        self._emit_progress(
-                            f"  OPTIONAL index {name} OOM — skipping (covered by "
-                            f"idx_addresses_canonical / idx_dedup_canon_groups). {exc}"
-                        )
-                        log_warning(f"Skipped optional index {name} after OOM: {exc}")
-                        try:
-                            conn.execute("ROLLBACK")
-                        except Exception:
-                            pass
-                        continue
-                    if oom:
-                        log_error(
-                            f"OOM building {name}; indexes so far: {sorted(existing)}. "
-                            f"Re-run address step to resume. Error: {exc}"
-                        )
-                        raise
-                    raise
+                    log_warning(f"Skipped index {name} after OOM: {exc}")
+                    continue
+                raise
         self._emit_progress(
             f"Step 5/6 done in {time.time() - step_start:.1f}s — indexes rebuilt"
         )
+
+    def _analyze_address_tables(self, mem: str, threads: int) -> None:
+        import os
+
+        if os.environ.get("SKIP_POST_STEP_OPTIMIZE", "").strip() in ("1", "true", "yes"):
+            self._emit_progress("Step 6/6: skip ANALYZE (SKIP_POST_STEP_OPTIMIZE)")
+            return
+        step_start = time.time()
+        self._emit_progress("Step 6/6: ANALYZE Addresses + Geocoding (no VACUUM)...")
+        try:
+            with self.db_ops.acquire_write_conn() as conn:
+                self._tune_index_conn(conn, mem, threads)
+                conn.execute("ANALYZE Addresses")
+                conn.execute("ANALYZE Geocoding")
+                self._commit_or_raise(conn, "step 6 analyze")
+            self._emit_progress(f"Step 6/6 done in {time.time() - step_start:.1f}s")
+        except Exception as exc:
+            err = str(exc).lower()
+            oom = (
+                "out of memory" in err
+                or "failed to pin" in err
+                or "could not allocate" in err
+            )
+            if oom:
+                log_warning(f"Step 6/6 ANALYZE OOM — skip: {exc}")
+                self._emit_progress(f"Step 6/6 ANALYZE OOM — skip after {time.time() - step_start:.1f}s")
+                return
+            raise
 
     def _sql_deduplicate_and_geocode(self) -> int:
         """SQL dedup with explicit commits so table swap survives OOM during index rebuild."""
@@ -722,16 +772,7 @@ class AddressDeduplicationProcessor(BaseProcessor):
                 "resuming index rebuild / vacuum only if needed."
             )
             self._rebuild_address_indexes()
-            # Skip VACUUM on resume (memory-hungry on 94M-row table); ANALYZE only.
-            step_start = time.time()
-            self._emit_progress("Step 6/6: ANALYZE Addresses + Geocoding (no VACUUM)...")
-            with self.db_ops.acquire_write_conn() as conn:
-                conn.execute(f"SET memory_limit='{mem}'")
-                conn.execute(f"SET threads={threads}")
-                conn.execute("ANALYZE Addresses")
-                conn.execute("ANALYZE Geocoding")
-                self._commit_or_raise(conn, "step 6 analyze")
-            self._emit_progress(f"Step 6/6 done in {time.time() - step_start:.1f}s")
+            self._analyze_address_tables(mem, threads)
             updated_count = self.db_ops.execute_query(
                 "SELECT COUNT(*) FROM Addresses WHERE master_id IS NOT NULL"
             ).fetchone()[0]
@@ -807,6 +848,10 @@ class AddressDeduplicationProcessor(BaseProcessor):
                     WHERE existing.canonical_address = g.canonical_address
                 )
                 AND COALESCE(g.po_box, '') = ''
+                AND (
+                  (g.address_line1 IS NOT NULL AND TRIM(g.address_line1) <> '')
+                  OR (g.address_line2 IS NOT NULL AND TRIM(g.address_line2) <> '')
+                )
             """)
             row = result.fetchone()
             inserted = int(row[0]) if row and row[0] is not None else 0
@@ -849,8 +894,8 @@ class AddressDeduplicationProcessor(BaseProcessor):
                     CAST(MIN(pc.root_id) AS UUID),
                     CAST(ANY_VALUE(g.geocoding_id) AS UUID)
                 FROM pending_canonicals pc
-                JOIN Geocoding g ON g.canonical_address = pc.canonical_address
                 JOIN Addresses addr ON addr.canonical_address = pc.canonical_address
+                LEFT JOIN Geocoding g ON g.canonical_address = pc.canonical_address
                 GROUP BY addr.address_id
             """)
             map_count = conn.execute("SELECT COUNT(*) FROM address_map").fetchone()[0] or 0
@@ -882,6 +927,7 @@ class AddressDeduplicationProcessor(BaseProcessor):
                     a.latitude,
                     a.longitude,
                     a.colocator,
+                    a.loose_colocator,
                     a.created_at
                 FROM Addresses a
                 LEFT JOIN address_map m ON a.address_id = m.address_id
@@ -896,18 +942,7 @@ class AddressDeduplicationProcessor(BaseProcessor):
         remaining_null = self._verify_dedup_applied(unprocessed, "step 4 commit")
 
         self._rebuild_address_indexes()
-
-        step_start = time.time()
-        # VACUUM on 94M rows needs more RAM than this host has; ANALYZE is enough.
-        self._emit_progress("Step 6/6: ANALYZE Addresses + Geocoding (no VACUUM)...")
-        with self.db_ops.acquire_write_conn() as conn:
-            conn.execute(f"SET memory_limit='{mem}'")
-            conn.execute("SET preserve_insertion_order=false")
-            conn.execute(f"SET threads={threads}")
-            conn.execute("ANALYZE Addresses")
-            conn.execute("ANALYZE Geocoding")
-            self._commit_or_raise(conn, "step 6 analyze")
-        self._emit_progress(f"Step 6/6 done in {time.time() - step_start:.1f}s")
+        self._analyze_address_tables(mem, threads)
 
         updated_count = self.db_ops.execute_query(
             "SELECT COUNT(*) FROM Addresses WHERE master_id IS NOT NULL"
